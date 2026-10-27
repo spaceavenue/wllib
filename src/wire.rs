@@ -1,3 +1,7 @@
+#![forbid(unsafe_code)]
+#![deny(clippy::indexing_slicing)]
+#![deny(clippy::arithmetic_side_effects)]
+
 //! Wire-format encoding/decoding for the Wayland protocol.
 //!
 //! Message format:
@@ -7,211 +11,284 @@
 //!     argument data, padded to 4-byte alignment
 //! All integers are native-endian.
 
-/// Read a `u32` argument at `idx`. Returns 0 if `idx` is out of range rather than panicking, since
-/// wire data is untrusted input and this crate has no allocator to build a proper error path around
-/// every 4-byte read.
-#[must_use]
-pub fn read_u32(buf: &[u8], idx: usize) -> u32 {
-  let Some(tail) = buf.get(idx..) else {
-    return 0;
-  };
-  let Some(&bytes) = tail.first_chunk::<4>() else {
-    return 0;
-  };
+use core::ffi::CStr;
 
-  u32::from_ne_bytes(bytes)
+use crate::error::WireError;
+
+pub const HEADER_LEN: usize = 8;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum MessageError {
+  BadSize,      // size < 8 or not a multiple of 4
+  Truncated,    // arg runs past end of message body
+  BadString,    // no NUL, interior NUL, bad UTF-8, or null where non-null required
+  TrailingData, // unread bytes after last arg
+  Overflow,     // writer capacity exceeded
 }
 
-/// Reads a u32 and returns it as an i32.
-#[must_use]
-pub fn read_i32(buf: &[u8], idx: usize) -> i32 {
-  read_u32(buf, idx) as i32
-}
-
-/// Read a `u16` argument at `idx`.
-#[must_use]
-pub fn read_u16(buf: &[u8], idx: usize) -> u16 {
-  if idx + 2 <= buf.len() {
-    let mut bytes = [0u8; 2];
-    bytes.copy_from_slice(&buf[idx..idx + 2]);
-    u16::from_ne_bytes(bytes)
-  } else {
-    0
-  }
-}
-
-/// Read a wire `string` argument at `idx`: a `u32` length prefix (including the NUL terminator),
-/// the string bytes, then padding to a 4-byte boundary.
-///
-/// Returns `(content, consumed)` where `content` excludes the NUL terminator and `consumed` is
-/// the total number of bytes occupied by this argument (length prefix + padded string), so the
-/// caller can find the next argument at `idx + consumed`. Returns `None` if the string lenfth is 0
-/// or buffer doesn't hold the full string.
-#[must_use]
-pub fn read_str(buf: &[u8], idx: usize) -> Option<(&str, usize)> {
-  let str_len = read_u32(buf, idx) as usize; // includes NUL terminator
-  if str_len == 0 {
-    return None;
-  }
-  let start = idx.checked_add(4)?;
-  let padded = (str_len.checked_add(3)?) & !3;
-  let total = 4usize.checked_add(padded)?;
-  if idx.checked_add(total)? > buf.len() {
-    return None;
-  }
-  if *buf.get(start + str_len - 1)? != 0 {
-    return None;
-  }
-  let content = core::str::from_utf8(buf.get(start..start + str_len - 1)?).ok()?;
-  Some((content, total))
+fn pad4(n: usize) -> Result<usize, MessageError> {
+  n.checked_add(3)
+    .map(|v| v & !3)
+    .ok_or(MessageError::Truncated)
 }
 
 /// 8-byte message header.
 #[derive(Clone, Copy)]
-pub struct MessageHeader {
-  pub sender: u32,
+pub struct Header {
+  pub object_id: u32,
   pub opcode: u16,
   pub size: u16,
 }
 
-impl MessageHeader {
+impl Header {
+  /// Decode a `Header` out of the given bytes.
   #[must_use]
-  pub fn new(sender: u32, opcode: u16, size: u16) -> Self {
+  pub fn decode(buf: [u8; HEADER_LEN]) -> Result<Self, WireError> {
+    let object_id = u32::from_ne_bytes([buf[0], buf[1], buf[2], buf[3]]);
+    let next_word = u32::from_ne_bytes([buf[4], buf[5], buf[6], buf[7]]);
+    let size = (next_word >> 16) as u16;
+    let opcode = (next_word & 0xffff) as u16;
+    if size < 8 || size % 4 != 0 {
+      return Err(WireError::BufferTooSmall);
+    }
+    Ok(Self {
+      object_id,
+      opcode,
+      size,
+    })
+  }
+
+  /// Encode a `Header` into a byte slice.
+  #[must_use]
+  pub fn encode(&self) -> [u8; HEADER_LEN] {
+    let mut out = [0u8; HEADER_LEN];
+    out[..4].copy_from_slice(&self.object_id.to_ne_bytes());
+    let next_word = (u32::from(self.size) << 16) | u32::from(self.opcode);
+    out[4..].copy_from_slice(&next_word.to_ne_bytes());
+    out
+  }
+  #[deprecated]
+  pub fn new(object_id: u32, opcode: u16, size: u16) -> Self {
     Self {
-      sender,
+      object_id,
       opcode,
       size,
     }
   }
 }
 
-/// Parse message header at `idx`.
-///
-/// Returns `None` if header doesn't fit, if `size` is smaller than header (malformed message),
-/// or if `size` would run past the end of `buf`. That last case doesn't distinguish "this is a
-/// malformed message" from "this message just hasn't fully arrived yet", which is exactly why
-/// callers walking a live socket use [`complete_message_len`] rather than calling this directly in
-/// a loop and treating `None` as "done for this batch": a `None` here can mean "stop, nothing more
-/// to parse" *or* "stop, and remember these trailing bytes for next time," and only the caller
-/// knows which.
-#[must_use]
-pub fn parse_header(buf: &[u8], idx: usize) -> Option<MessageHeader> {
-  if idx + 8 > buf.len() {
-    return None;
-  }
-  let sender = read_u32(buf, idx);
-  let opcode = read_u16(buf, idx + 4);
-  let size = read_u16(buf, idx + 6);
-  if size < 8 || idx + (size as usize) > buf.len() {
-    return None;
-  }
-  Some(MessageHeader::new(sender, opcode, size))
+/// Outgoing wire message. Constructed via a `Writer`.
+#[derive(Copy, Clone)]
+pub struct Message<'a> {
+  pub header: Header,
+  body: &'a [u8],
 }
 
-/// Given `total` valid bytes at the front of `buf`, return how many of them form zero or more
-/// *complete* wire messages laid back-to-back from the start. `total - result` is whatever's left
-/// over: either 0 (everything parsed cleanly) or the leading bytes of one more message that
-/// hasn't fully arrived over the wire yet.
-///
-/// This exists as its own pure function for two reasons: it's the one piece of that carry-over
-/// logic that doesn't touch a real socket, so it can be unit tested directly; and it's genuinely
-/// just `parse_header` applied repeatedly, which belongs next to `parse_header` rather than off in
-/// the transport layer.
-#[must_use]
-pub fn complete_message_len(buf: &[u8], total: usize) -> usize {
-  let mut end = 0;
-  // `parse_header` bounds itself to `buf[..total]` on every call (not the caller-supplied `buf`'s
-  // full length) specifically so any stale bytes sitting past `total` never get misread as part of
-  // this batch.
-  while let Some(header) = parse_header(&buf[..total], end) {
-    end += header.size as usize;
+impl<'a> Message<'a> {
+  /// Read arguments from a `Message` via a `Reader`.
+  pub fn args(&self) -> Reader<'a> {
+    Reader { buf: self.body }
   }
-  end
 }
 
-/// Outgoing wire message with a fixed 256-byte capacity. Writes past capacity are silently dropped
-/// rather than panicking.
-pub struct Message {
-  header: MessageHeader,
-  data: [u8; 256],
+/// A cursor for reading values from an array.
+#[derive(Copy, Clone)]
+pub struct Reader<'a> {
+  buf: &'a [u8],
 }
 
-impl Message {
-  /// Create a new message targeting `obj_id` with request/event `opcode`
-  #[must_use]
-  pub fn new(obj_id: u32, opcode: u16) -> Self {
-    let header = MessageHeader::new(obj_id, opcode, 8);
-    let mut msg = Self {
-      header,
-      data: [0; 256],
+impl<'a> Reader<'a> {
+  fn take(&mut self, n: usize) -> Result<&'a [u8], MessageError> {
+    let (head, tail) = self
+      .buf
+      .split_at_checked(n)
+      .ok_or(MessageError::Truncated)?;
+    self.buf = tail;
+    Ok(head)
+  }
+
+  /// Reads an `u32` from the message.
+  pub fn u32(&mut self) -> Result<u32, MessageError> {
+    let bytes = self
+      .take(4)?
+      .first_chunk::<4>()
+      .ok_or(MessageError::Truncated)?;
+    Ok(u32::from_ne_bytes(*bytes))
+  }
+
+  /// Reads an `i32` from the message.
+  pub fn i32(&mut self) -> Result<i32, MessageError> {
+    self.u32().map(|v| v.cast_signed())
+  }
+
+  /// Reads an `array` from the message.
+  pub fn array(&mut self) -> Result<&'a [u8], MessageError> {
+    let len = self.u32()? as usize;
+    let data = self.take(pad4(len)?)?;
+    data.get(..len).ok_or(MessageError::Truncated)
+  }
+
+  /// Returns either a `string` (as `Ok(&str)`), a "null/empty" `string` (as `Ok(None)`) or an error
+  /// if the `string` is invalid.
+  /// Useful when not receiving a `string` is acceptable, for instance.
+  pub fn opt_str(&mut self) -> Result<Option<&'a str>, MessageError> {
+    let len = self.u32()? as usize;
+    if len == 0 {
+      return Ok(None);
+    }
+    let data = self.take(pad4(len)?)?;
+    let (nul, text) = data
+      .get(..len)
+      .ok_or(MessageError::Truncated)?
+      .split_last()
+      .ok_or(MessageError::BadString)?;
+    if *nul != 0 || text.contains(&0) {
+      return Err(MessageError::BadString);
+    }
+    core::str::from_utf8(text)
+      .map(Some)
+      .map_err(|_| MessageError::BadString)
+  }
+
+  /// Returns either a `string` or an error if the `string` is invalid.
+  pub fn str(&mut self) -> Result<&'a str, MessageError> {
+    self.opt_str()?.ok_or(MessageError::BadString)
+  }
+
+  pub fn finish(&mut self) -> Result<(), MessageError> {
+    if self.buf.is_empty() {
+      Ok(())
+    } else {
+      return Err(MessageError::TrailingData);
+    }
+  }
+}
+
+/// Fixed capacity `Message` encoder. Errors are only surfaced by `finish()`, which allows for
+/// chaining writes.
+pub struct Writer<const N: usize> {
+  buf: [u8; N],
+  len: usize,
+  object_id: u32,
+  opcode: u16,
+  err: Option<MessageError>,
+}
+
+impl<const N: usize> Writer<N> {
+  /// Construct a new writer for the given `object_id` and `opcode`.
+  pub fn new(object_id: u32, opcode: u16) -> Self {
+    const { assert!(N >= HEADER_LEN && N <= u16::MAX as usize) };
+    Self {
+      buf: [0; N],
+      len: HEADER_LEN,
+      object_id,
+      opcode,
+      err: None,
+    }
+  }
+
+  fn fail(&mut self, e: MessageError) {
+    self.err.get_or_insert(e);
+  }
+
+  fn reserve(&mut self, n: usize) -> Option<&mut [u8]> {
+    if self.err.is_some() {
+      return None;
+    }
+
+    let Some(end) = self.len.checked_add(n) else {
+      self.fail(MessageError::Overflow);
+      return None;
     };
-    msg.data[0..4].copy_from_slice(&obj_id.to_ne_bytes());
-    msg.data[4..6].copy_from_slice(&opcode.to_ne_bytes());
-    msg.sync_size();
-    msg
-  }
 
-  fn sync_size(&mut self) {
-    self.data[6..8].copy_from_slice(&self.header.size.to_ne_bytes());
-  }
-
-  pub fn write_u32(&mut self, val: u32) -> bool {
-    let current = self.header.size as usize;
-    if current + 4 > self.data.len() {
-      return false;
-    }
-    self.data[current..current + 4].copy_from_slice(&val.to_ne_bytes());
-    self.header.size += 4;
-    self.sync_size();
-    true
-  }
-
-  pub fn write_i32(&mut self, val: i32) -> bool {
-    self.write_u32(val as u32)
-  }
-
-  /// Write a `string` argument from a `&str`.
-  pub fn write_str(&mut self, s: &str) -> bool {
-    let s_len = s.len() + 1;
-    let padded = (s_len + 3) & !3;
-    let needed = 4 + padded;
-
-    let current = self.header.size as usize;
-    if current + needed > self.data.len() {
-      return false;
+    if end > N {
+      self.fail(MessageError::Overflow);
+      return None;
     }
 
-    self.data[current..current + 4].copy_from_slice(&(s_len as u32).to_ne_bytes());
-    self.data[current + 4..current + 4 + s.len()].copy_from_slice(s.as_bytes());
-    self.data[current + 4 + s.len()..current + needed].fill(0);
-
-    self.header.size += needed as u16;
-    self.sync_size();
-    true
+    let start = core::mem::replace(&mut self.len, end);
+    self.buf.get_mut(start..end)
   }
 
-  /// Write a `string` argument from a `&CStr`.
-  pub fn write_cstr(&mut self, s: &core::ffi::CStr) -> bool {
-    let bytes = s.to_bytes_with_nul();
-    let padded = (bytes.len() + 3) & !3;
-    let needed = 4 + padded;
+  fn bytes_arg(&mut self, data: &[u8], nul: bool) -> &mut Self {
+    let wire_len = data.len() + usize::from(nul); // slice len <= isize::MAX
 
-    let current = self.header.size as usize;
-    if current + needed > self.data.len() {
-      return false;
+    let Ok(len32) = u32::try_from(wire_len) else {
+      self.fail(MessageError::Overflow);
+      return self;
+    };
+
+    let Ok(padded) = pad4(wire_len) else {
+      self.fail(MessageError::Overflow);
+      return self;
+    };
+
+    self.u32(len32);
+
+    if let Some(dst) = self.reserve(padded) {
+      if let Some((head, _)) = dst.split_at_mut_checked(data.len()) {
+        head.copy_from_slice(data);
+      }
     }
 
-    self.data[current..current + 4].copy_from_slice(&(bytes.len() as u32).to_ne_bytes());
-    self.data[current + 4..current + 4 + bytes.len()].copy_from_slice(bytes);
-    self.data[current + 4 + bytes.len()..current + needed].fill(0);
-
-    self.header.size += needed as u16;
-    self.sync_size();
-    true
+    self
   }
 
-  #[must_use]
-  pub fn as_bytes(&self) -> &[u8] {
-    &self.data[..self.header.size as usize]
+  /// Writes a `u32` to the message.
+  pub fn u32(&mut self, v: u32) -> &mut Self {
+    if let Some(dst) = self.reserve(4) {
+      dst.copy_from_slice(&v.to_ne_bytes());
+    }
+    self
+  }
+
+  /// Writes a `i32` to the message.
+  pub fn i32(&mut self, v: i32) -> &mut Self {
+    self.u32(v as u32)
+  }
+
+  /// Writes an `array` to the message.
+  pub fn array(&mut self, data: &[u8]) -> &mut Self {
+    self.bytes_arg(data, false)
+  }
+
+  /// Writes a `string` to the message.
+  pub fn str(&mut self, data: &str) -> &mut Self {
+    if data.as_bytes().contains(&0) {
+      self.fail(MessageError::BadString);
+      return self;
+    }
+    self.bytes_arg(data.as_bytes(), true)
+  }
+
+  /// Writes a `CStr` to the message.
+  pub fn cstr(&mut self, data: &CStr) -> &mut Self {
+    self.bytes_arg(data.to_bytes(), true)
+  }
+
+  /// Writes an "empty" `string` to the message.
+  pub fn null_str(&mut self) -> &mut Self {
+    self.u32(0)
+  }
+
+  /// Finish writing the message. Returns the message as a slice, or the error caught thus far (if
+  /// any).
+  pub fn finish(&mut self) -> Result<&[u8], MessageError> {
+    if let Some(e) = self.err {
+      return Err(e);
+    }
+
+    let size = u16::try_from(self.len).map_err(|_| MessageError::Overflow)?;
+    let header = Header {
+      object_id: self.object_id,
+      opcode: self.opcode,
+      size,
+    };
+
+    if let Some(h) = self.buf.first_chunk_mut::<HEADER_LEN>() {
+      *h = header.encode();
+    }
+
+    self.buf.get(..self.len).ok_or(MessageError::Overflow)
   }
 }
