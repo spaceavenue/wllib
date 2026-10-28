@@ -13,23 +13,44 @@
 
 use core::ffi::CStr;
 
-use crate::error::WireError;
-
 pub const HEADER_LEN: usize = 8;
 
+/// Errors that may be produced while message parsing.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum MessageError {
-  BadSize,      // size < 8 or not a multiple of 4
-  Truncated,    // arg runs past end of message body
-  BadString,    // no NUL, interior NUL, bad UTF-8, or null where non-null required
-  TrailingData, // unread bytes after last arg
-  Overflow,     // writer capacity exceeded
+  /// Size < 8 or not a multiple of 4
+  BadSize,
+  /// Argument runs past end of message body
+  Truncated,
+  /// No NUL, interior NUL, bad UTF-8 or null where non-null required.
+  BadString,
+  /// Unread bytes after last argument
+  TrailingData,
+  /// Writer capacity exceeded.
+  Overflow,
 }
 
 fn pad4(n: usize) -> Result<usize, MessageError> {
   n.checked_add(3)
     .map(|v| v & !3)
     .ok_or(MessageError::Truncated)
+}
+
+/// Get the next complete `Message` from `buf`, along with the rest of the `buf`.
+/// `Ok(None)` signifies there are no complete messages yet, an an error signifies a malformed
+/// buffer/header.
+pub fn next_message(buf: &[u8]) -> Result<Option<(Message<'_>, &[u8])>, MessageError> {
+  let Some(&hdr) = buf.first_chunk::<HEADER_LEN>() else {
+    return Ok(None);
+  };
+
+  let header = Header::decode(hdr)?;
+  let Some((msg, rest)) = buf.split_at_checked(usize::from(header.size)) else {
+    return Ok(None);
+  };
+
+  let body = msg.get(HEADER_LEN..).ok_or(MessageError::BadSize)?;
+  Ok(Some((Message { header, body }, rest)))
 }
 
 /// 8-byte message header.
@@ -43,13 +64,13 @@ pub struct Header {
 impl Header {
   /// Decode a `Header` out of the given bytes.
   #[must_use]
-  pub fn decode(buf: [u8; HEADER_LEN]) -> Result<Self, WireError> {
+  pub fn decode(buf: [u8; HEADER_LEN]) -> Result<Self, MessageError> {
     let object_id = u32::from_ne_bytes([buf[0], buf[1], buf[2], buf[3]]);
     let next_word = u32::from_ne_bytes([buf[4], buf[5], buf[6], buf[7]]);
     let size = (next_word >> 16) as u16;
     let opcode = (next_word & 0xffff) as u16;
     if size < 8 || size % 4 != 0 {
-      return Err(WireError::BufferTooSmall);
+      return Err(MessageError::BadSize);
     }
     Ok(Self {
       object_id,

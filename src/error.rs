@@ -1,7 +1,7 @@
 //! Error types for the transport/protocol layer.
 
 use crate::fmt_lite::StringOnStack;
-use crate::wire::{read_str, read_u32};
+use crate::wire::{Message, MessageError};
 
 /// A failed syscall, captured with `errno` at the point of failure.
 ///
@@ -29,12 +29,7 @@ pub trait SysResultExt<T> {
 impl<T> SysResultExt<T> for Result<T, rustix::io::Errno> {
   #[inline]
   fn syserr(self, call: &'static str) -> Result<T, WireError> {
-    self.map_err(|e| {
-      WireError::Sys(SysError {
-        call,
-        errno: e.raw_os_error(),
-      })
-    })
+    self.map_err(|e| WireError::Sys(SysError::from_errno(call, e)))
   }
 }
 
@@ -53,18 +48,20 @@ pub struct ProtocolError {
 
 impl ProtocolError {
   #[must_use]
-  pub fn from(buf: &[u8], idx: usize) -> Self {
-    let object_id = read_u32(buf, idx + 8);
-    let code = read_u32(buf, idx + 12);
+  pub fn parse(msg: &Message<'_>) -> Result<Self, MessageError> {
+    let mut r = msg.args();
+    let object_id = r.u32()?;
+    let code = r.u32()?;
     let mut message: StringOnStack<MESSAGE_CAP> = StringOnStack::new();
-    if let Some((text, _)) = read_str(buf, idx + 16) {
+    if let Ok(text) = r.str() {
       message.push(text);
     }
-    Self {
+
+    Ok(Self {
       object_id,
       code,
       message,
-    }
+    })
   }
 }
 
@@ -76,10 +73,26 @@ pub enum WireError {
   /// The compositor sent a `wl_display::error` event, a fatal protocol violation. The
   /// connection should be treated as dead once this is observed.
   Protocol(ProtocolError),
+  /// TODO: add message here
+  Parse(MessageError),
   /// The provided socket path was invalid or exceeded the maximum Unix socket path length.
   InvalidPath,
   /// The buffer was too small for framing messages.
   BufferTooSmall,
+  /// TODO: add message here
+  MessageTooLarge,
+  /// TODO: add message here
+  TooManyFds,
+  /// TODO: add message here
+  FdOverflow,
+  ///TODO: add message here
+  IdsExhausted,
   /// The compositor closed the connection (`recv` returned EOF).
   ConnectionClosed,
+}
+
+impl From<MessageError> for WireError {
+  fn from(value: MessageError) -> Self {
+    Self::Parse(value)
+  }
 }
