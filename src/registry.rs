@@ -1,15 +1,21 @@
-use crate::dispatch::EventHandler;
-use crate::error::{ProtocolError, WireError};
-use crate::protocols::wl_callback::SYNC_CALLBACK_ID;
+use crate::dispatch::{EventHandler, check_display_err};
+use crate::error::WireError;
+use crate::protocols::wl_callback::{self, SYNC_CALLBACK_ID};
 use crate::protocols::wl_display::{self, DISPLAY_ID};
 use crate::protocols::wl_registry::{self, REGISTRY_ID};
-use crate::transport::Connection;
-use crate::wire::{Message, parse_header, read_str, read_u32};
+use crate::transport::{Connection, Ctx};
+use crate::wire::Writer;
 
 /// Implement to receive each advertised global during [`crawl`]. For e.g., match on `interface` and
-/// for the ones you want, call `conn.alloc_id()` and [`bind`] to claim it.
+/// for the ones you want, call `cx.alloc_id()` and [`bind`] to claim it.
 pub trait GlobalHandler {
-  fn on_global(&mut self, conn: &mut Connection, name: u32, interface: &str, version: u32);
+  fn on_global(
+    &mut self,
+    cx: &mut Ctx<'_>,
+    name: u32,
+    interface: &str,
+    version: u32,
+  ) -> Result<(), WireError>;
 }
 
 /// Build and send a `wl_registry::bind(name, interface, version, new_id)` request.
@@ -17,70 +23,61 @@ pub trait GlobalHandler {
 /// `version` should already be clamped to what the compositor advertised — see
 /// [`clamp_version`].
 pub fn bind(
-  conn: &Connection,
+  cx: &Ctx<'_>,
   name: u32,
   interface: &str,
   version: u32,
   new_id: u32,
 ) -> Result<(), WireError> {
-  let mut msg = Message::new(REGISTRY_ID, crate::protocols::wl_registry::request::BIND);
-  msg.write_u32(name);
-  msg.write_str(interface);
-  msg.write_u32(version);
-  msg.write_u32(new_id);
-  conn.send(&msg, None)
+  let mut w = Writer::<128>::new(REGISTRY_ID, wl_registry::request::BIND);
+  w.u32(name).str(interface).u32(version).u32(new_id);
+  cx.send(w.finish()?, &[])
 }
 
 /// Clamp a desired bind version down to what the compositor actually advertised.
 #[must_use]
 pub fn clamp_version(wanted: u32, advertised: u32) -> u32 {
-  if advertised < wanted {
-    advertised
-  } else {
-    wanted
-  }
+  wanted.min(advertised)
 }
 
-pub fn crawl<H: GlobalHandler + EventHandler>(
-  conn: &mut Connection,
+pub fn crawl<const N: usize, H: GlobalHandler + EventHandler>(
+  conn: &mut Connection<N>,
   handler: &mut H,
 ) -> Result<(), WireError> {
   // create registry object with id 2
-  let mut reg_msg = Message::new(DISPLAY_ID, wl_display::request::GET_REGISTRY);
-  reg_msg.write_u32(REGISTRY_ID);
-  conn.send(&reg_msg, None)?;
+  let mut w = Writer::<16>::new(DISPLAY_ID, wl_display::request::GET_REGISTRY);
+  w.u32(REGISTRY_ID);
+  conn.send(w.finish()?, &[])?;
 
   // sync call to make sure registry globals are sent
-  let mut sync_msg = Message::new(DISPLAY_ID, wl_display::request::SYNC);
-  sync_msg.write_u32(SYNC_CALLBACK_ID);
-  conn.send(&sync_msg, None)?;
+  let mut w = Writer::<16>::new(DISPLAY_ID, wl_display::request::SYNC);
+  w.u32(SYNC_CALLBACK_ID);
+  conn.send(w.finish()?, &[])?;
 
+  // iterate over all protocol messages received in this packet.
   loop {
-    let mut buf = [0u8; 4096];
-    let data = conn.recv_framed(&mut buf)?;
+    {
+      let (rx, mut cx) = conn.split();
+      while let Some(msg) = rx.next_message()? {
+        check_display_err(&msg)?;
+        let h = msg.header;
+        if h.object_id == REGISTRY_ID && h.opcode == wl_registry::event::GLOBAL {
+          let mut r = msg.args();
+          let name = r.u32()?;
+          let interface = r.str()?;
+          let version = r.u32()?;
+          r.finish()?;
 
-    let mut idx = 0;
-    // iterate over all protocol messages received in this packet.
-    while let Some(header) = parse_header(data, idx) {
-      if header.sender == REGISTRY_ID && header.opcode == wl_registry::event::GLOBAL {
-        let name = read_u32(data, idx + 8);
-        if let Some((interface, consumed)) = read_str(data, idx + 12) {
-          let version = read_u32(data, idx + 12 + consumed);
-          handler.on_global(conn, name, interface, version);
+          handler.on_global(&mut cx, name, interface, version)?;
+        } else if h.object_id == SYNC_CALLBACK_ID && h.opcode == wl_callback::event::DONE {
+          return Ok(());
+        } else {
+          // any other event can show up here interleaved with registry/sync traffic. forward it to
+          // the `EventHandler` the caller already defines for dispatch.
+          handler.handle_event(&mut cx, msg)?;
         }
-      } else if header.sender == DISPLAY_ID
-        && header.opcode == crate::protocols::wl_display::event::ERROR
-      {
-        return Err(WireError::Protocol(ProtocolError::from(data, idx)));
-      } else if header.sender == SYNC_CALLBACK_ID {
-        return Ok(());
-      } else {
-        // any other event can show up here interleaved with registry/sync traffic in the same
-        // recv() batch. forward it to the `EventHandler` the caller already defines for dispatch.
-        let event_data = &data[idx + 8..idx + header.size as usize];
-        handler.handle_event(conn, header.sender, header.opcode, event_data);
       }
-      idx += header.size as usize;
     }
+    conn.fill()?;
   }
 }

@@ -63,7 +63,6 @@ pub struct Header {
 
 impl Header {
   /// Decode a `Header` out of the given bytes.
-  #[must_use]
   pub fn decode(buf: [u8; HEADER_LEN]) -> Result<Self, MessageError> {
     let object_id = u32::from_ne_bytes([buf[0], buf[1], buf[2], buf[3]]);
     let next_word = u32::from_ne_bytes([buf[4], buf[5], buf[6], buf[7]]);
@@ -88,7 +87,7 @@ impl Header {
     out[4..].copy_from_slice(&next_word.to_ne_bytes());
     out
   }
-  #[deprecated]
+  #[must_use]
   pub fn new(object_id: u32, opcode: u16, size: u16) -> Self {
     Self {
       object_id,
@@ -107,6 +106,7 @@ pub struct Message<'a> {
 
 impl<'a> Message<'a> {
   /// Read arguments from a `Message` via a `Reader`.
+  #[must_use]
   pub fn args(&self) -> Reader<'a> {
     Reader { buf: self.body }
   }
@@ -139,7 +139,7 @@ impl<'a> Reader<'a> {
 
   /// Reads an `i32` from the message.
   pub fn i32(&mut self) -> Result<i32, MessageError> {
-    self.u32().map(|v| v.cast_signed())
+    self.u32().map(u32::cast_signed)
   }
 
   /// Reads an `array` from the message.
@@ -180,7 +180,7 @@ impl<'a> Reader<'a> {
     if self.buf.is_empty() {
       Ok(())
     } else {
-      return Err(MessageError::TrailingData);
+      Err(MessageError::TrailingData)
     }
   }
 }
@@ -197,6 +197,7 @@ pub struct Writer<const N: usize> {
 
 impl<const N: usize> Writer<N> {
   /// Construct a new writer for the given `object_id` and `opcode`.
+  #[must_use]
   pub fn new(object_id: u32, opcode: u16) -> Self {
     const { assert!(N >= HEADER_LEN && N <= u16::MAX as usize) };
     Self {
@@ -232,7 +233,9 @@ impl<const N: usize> Writer<N> {
   }
 
   fn bytes_arg(&mut self, data: &[u8], nul: bool) -> &mut Self {
-    let wire_len = data.len() + usize::from(nul); // slice len <= isize::MAX
+    // slice len <= isize::MAX, it's fine
+    #[allow(clippy::arithmetic_side_effects)]
+    let wire_len = data.len() + usize::from(nul);
 
     let Ok(len32) = u32::try_from(wire_len) else {
       self.fail(MessageError::Overflow);
@@ -246,10 +249,10 @@ impl<const N: usize> Writer<N> {
 
     self.u32(len32);
 
-    if let Some(dst) = self.reserve(padded) {
-      if let Some((head, _)) = dst.split_at_mut_checked(data.len()) {
-        head.copy_from_slice(data);
-      }
+    if let Some(dst) = self.reserve(padded)
+      && let Some((head, _)) = dst.split_at_mut_checked(data.len())
+    {
+      head.copy_from_slice(data);
     }
 
     self
@@ -265,7 +268,7 @@ impl<const N: usize> Writer<N> {
 
   /// Writes a `i32` to the message.
   pub fn i32(&mut self, v: i32) -> &mut Self {
-    self.u32(v as u32)
+    self.u32(v.cast_unsigned())
   }
 
   /// Writes an `array` to the message.

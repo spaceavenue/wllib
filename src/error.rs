@@ -47,7 +47,6 @@ pub struct ProtocolError {
 }
 
 impl ProtocolError {
-  #[must_use]
   pub fn parse(msg: &Message<'_>) -> Result<Self, MessageError> {
     let mut r = msg.args();
     let object_id = r.u32()?;

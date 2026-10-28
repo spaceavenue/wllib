@@ -1,42 +1,53 @@
-use crate::error::{MESSAGE_CAP, ProtocolError, WireError};
-use crate::fmt_lite::StringOnStack;
-use crate::protocols::wl_display::DISPLAY_ID;
-use crate::transport::Connection;
-use crate::wire::{parse_header, read_str, read_u32};
+use crate::error::{ProtocolError, WireError};
+use crate::protocols::wl_display::{self, DISPLAY_ID};
+use crate::transport::{Connection, Ctx};
+use crate::wire::Message;
 
 /// Implement to receive protocol events once the registry crawl is done.
 ///
-/// `data` is the bytes immediately following the 8-byte header, up to the next message. Use
-/// [`crate::wire::read_u32`] etc. with offsets relative to the start of `data` to read.
+/// `msg` contains the connection's borrowed receive buffer. Read through it using
+/// ['Message::args'].
+///
+/// `cx` allows sending requests, allocating ids and taking received FDs while
+/// `msg` is borrowed.
 pub trait EventHandler {
-  fn handle_event(&mut self, conn: &mut Connection, sender: u32, opcode: u16, data: &[u8]);
+  fn handle_event(&mut self, cx: &mut Ctx<'_>, msg: Message<'_>) -> Result<(), WireError>;
 }
 
-/// Block on a `recv()` call and dispatch every complete message found in it to `handler`.
-pub fn dispatch_once<H: EventHandler>(
-  conn: &mut Connection,
+pub(crate) fn check_display_err(msg: &Message<'_>) -> Result<(), WireError> {
+  if msg.header.object_id == DISPLAY_ID && msg.header.opcode == wl_display::event::ERROR {
+    Err(WireError::Protocol(ProtocolError::parse(&msg)?))
+  } else {
+    Ok(())
+  }
+}
+
+/// Dispatch all buffered message without blocking. Returns number of messages dispatched.
+pub fn dispatch_pending<const N: usize, H: EventHandler>(
+  conn: &mut Connection<N>,
+  handler: &mut H,
+) -> Result<usize, WireError> {
+  let (rx, mut cx) = conn.split();
+  let mut count = 0;
+  while let Some(msg) = rx.next_message()? {
+    check_display_err(&msg)?;
+    handler.handle_event(&mut cx, msg)?;
+    count += 1;
+  }
+
+  Ok(count)
+}
+
+/// Block until at least one message has been dispatched. Messages already buffered are dispatched
+/// first.
+pub fn dispatch_once<const N: usize, H: EventHandler>(
+  conn: &mut Connection<N>,
   handler: &mut H,
 ) -> Result<(), WireError> {
-  let mut buf = [0u8; 4096];
-  let data = conn.recv_framed(&mut buf)?;
-  let mut idx = 0;
-  while let Some(header) = parse_header(data, idx) {
-    if header.sender == DISPLAY_ID && header.opcode == crate::protocols::wl_display::event::ERROR {
-      let object_id = read_u32(data, idx + 8);
-      let code = read_u32(data, idx + 12);
-      let mut message: StringOnStack<MESSAGE_CAP> = StringOnStack::new();
-      if let Some((text, _)) = read_str(data, idx + 16) {
-        message.push(text);
-      }
-      return Err(WireError::Protocol(ProtocolError {
-        object_id,
-        code,
-        message,
-      }));
+  loop {
+    if dispatch_pending(conn, handler)? > 0 {
+      return Ok(());
     }
-    let event_data = &data[idx + 8..idx + header.size as usize];
-    handler.handle_event(conn, header.sender, header.opcode, event_data);
-    idx += header.size as usize;
+    conn.fill()?;
   }
-  Ok(())
 }

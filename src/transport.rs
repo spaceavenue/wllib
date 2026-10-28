@@ -11,7 +11,7 @@ use rustix::net::{
   connect, recvmsg, sendmsg, socket_with,
 };
 
-use crate::error::{SysError, SysResultExt, WireError};
+use crate::error::{ProtocolError, SysError, SysResultExt, WireError};
 use crate::wire::{self, Message};
 
 const DEFAULT_RX_CAP: usize = 4096;
@@ -34,10 +34,12 @@ impl<const N: usize> FdQueue<N> {
     }
   }
 
+  #[must_use]
   pub fn len(&self) -> usize {
     self.len
   }
 
+  #[must_use]
   pub fn is_empty(&self) -> bool {
     self.len == 0
   }
@@ -94,6 +96,7 @@ impl Io {
     Ok(Self { socket_fd })
   }
 
+  #[must_use]
   pub fn from_fd(fd: OwnedFd) -> Self {
     Self { socket_fd: fd }
   }
@@ -110,7 +113,7 @@ impl Io {
       let rest = if sent == 0 && !fds.is_empty() {
         let mut space = [MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(MAX_FDS))];
         let mut cmsg = SendAncillaryBuffer::new(&mut space);
-        cmsg.push(SendAncillaryMessage::ScmRights(&fds));
+        cmsg.push(SendAncillaryMessage::ScmRights(fds));
         sendmsg(&self.socket_fd, &iov, &mut cmsg, SendFlags::NOSIGNAL)
       } else {
         let mut cmsg = SendAncillaryBuffer::default();
@@ -186,6 +189,7 @@ impl<const N: usize> Rx<N> {
     }
   }
 
+  #[must_use]
   pub fn buffered(&self) -> usize {
     self.end - self.start
   }
@@ -196,7 +200,7 @@ impl<const N: usize> Rx<N> {
     let avail = self.buf.get(self.start..self.end).unwrap_or(&[]);
     match wire::next_message(avail)? {
       Some((msg, rest)) => {
-        self.end.saturating_sub(rest.len());
+        self.start = self.end.saturating_sub(rest.len());
         Ok(Some(msg))
       }
       None => Ok(None),
@@ -261,18 +265,22 @@ pub struct Connection<const N: usize = DEFAULT_RX_CAP> {
   ids: IdAlloc,
   fds: FdQueue<MAX_FDS>,
   rx: Rx<N>,
+  protocol_error: Option<ProtocolError>,
 }
 
 impl<const N: usize> Connection<N> {
+  #[must_use]
   pub fn from_io(io: Io) -> Self {
     Self {
       io,
       ids: IdAlloc { next: 4 },
       fds: FdQueue::new(),
       rx: Rx::new(),
+      protocol_error: None,
     }
   }
 
+  #[must_use]
   pub fn as_raw_fd(&self) -> RawFd {
     self.io.socket_fd.as_raw_fd()
   }
@@ -285,6 +293,7 @@ impl<const N: usize> Connection<N> {
     self.io.send(bytes, fds)
   }
 
+  #[must_use]
   pub fn buffered(&self) -> usize {
     self.rx.buffered()
   }
