@@ -11,7 +11,7 @@ use rustix::net::{
   connect, recvmsg, sendmsg, socket_with,
 };
 
-use crate::error::{ProtocolError, SysError, SysResultExt, WireError};
+use crate::error::{SysError, SysResultExt, WireError};
 use crate::wire::{self, Message};
 
 const DEFAULT_RX_CAP: usize = 4096;
@@ -265,7 +265,6 @@ pub struct Connection<const N: usize = DEFAULT_RX_CAP> {
   ids: IdAlloc,
   fds: FdQueue<MAX_FDS>,
   rx: Rx<N>,
-  protocol_error: Option<ProtocolError>,
 }
 
 impl<const N: usize> Connection<N> {
@@ -276,7 +275,6 @@ impl<const N: usize> Connection<N> {
       ids: IdAlloc { next: 4 },
       fds: FdQueue::new(),
       rx: Rx::new(),
-      protocol_error: None,
     }
   }
 
