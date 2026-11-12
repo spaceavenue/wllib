@@ -3,6 +3,7 @@
 use core::mem::MaybeUninit;
 
 use rustix::cmsg_space;
+use rustix::event::{PollFd, PollFlags, poll};
 use rustix::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd, RawFd};
 use rustix::io::{Errno, IoSlice, IoSliceMut};
 use rustix::net::{
@@ -124,6 +125,7 @@ impl Io {
         Ok(0) => return Err(WireError::ConnectionClosed),
         Ok(n) => sent += n,
         Err(Errno::INTR) => {}
+        Err(Errno::AGAIN) => self.wait_for(PollFlags::OUT)?,
         Err(e) => return Err(WireError::Sys(SysError::from_errno("sendmsg", e))),
       }
     }
@@ -143,6 +145,7 @@ impl Io {
         RecvFlags::CMSG_CLOEXEC,
       ) {
         Err(Errno::INTR) => {}
+        Err(Errno::AGAIN) => self.wait_for(PollFlags::IN)?,
         other => break other,
       }
     };
@@ -164,6 +167,17 @@ impl Io {
       return Err(WireError::ConnectionClosed);
     }
     Ok(msg.bytes)
+  }
+
+  fn wait_for(&self, flags: PollFlags) -> Result<(), WireError> {
+    loop {
+      let mut pfd = [PollFd::new(&self.socket_fd, flags)];
+      match poll(&mut pfd, None) {
+        Ok(_) => return Ok(()),
+        Err(Errno::INTR) => {}
+        Err(e) => return Err(WireError::Sys(SysError::from_errno("poll", e))),
+      }
+    }
   }
 }
 
@@ -225,12 +239,36 @@ impl<const N: usize> Rx<N> {
   }
 }
 
+/// Released ids remembered for reuse.
+const FREE_IDS: usize = 32;
+
+/// Object id allocator.
 pub struct IdAlloc {
   next: u32,
+  free: [u32; FREE_IDS],
+  free_len: usize,
 }
 
 impl IdAlloc {
-  fn alloc(&mut self) -> Result<u32, WireError> {
+  /// Ids 1 (`wl_display`), 2 (`wl_registry`) and 3 (registry-crawl sync callback) are reserved by
+  /// [`crate::registry::crawl`] so allocation starts at 4.
+  #[must_use]
+  pub const fn new() -> Self {
+    Self {
+      next: 4,
+      free: [0; FREE_IDS],
+      free_len: 0,
+    }
+  }
+
+  pub fn alloc(&mut self) -> Result<u32, WireError> {
+    if self.free_len > 0 {
+      self.free_len -= 1;
+      if let Some(&id) = self.free.get(self.free_len) {
+        return Ok(id);
+      }
+    }
+
     if self.next > MAX_ID {
       return Err(WireError::IdsExhausted);
     }
@@ -238,6 +276,26 @@ impl IdAlloc {
     let id = self.next;
     self.next += 1;
     Ok(id)
+  }
+
+  pub fn release(&mut self, id: u32) {
+    if id < 4 || id >= self.next || id > MAX_ID {
+      return;
+    }
+    let live = self.free.get(..self.free_len).unwrap_or(&[]);
+    if live.contains(&id) {
+      return;
+    }
+    if let Some(slot) = self.free.get_mut(self.free_len) {
+      *slot = id;
+      self.free_len += 1;
+    }
+  }
+}
+
+impl Default for IdAlloc {
+  fn default() -> Self {
+    Self::new()
   }
 }
 
@@ -254,6 +312,10 @@ impl Ctx<'_> {
 
   pub fn alloc(&mut self) -> Result<u32, WireError> {
     self.ids.alloc()
+  }
+
+  pub fn release_id(&mut self, id: u32) {
+    self.ids.release(id);
   }
 
   pub fn pop_fd(&mut self) -> Option<OwnedFd> {
@@ -273,7 +335,7 @@ impl<const N: usize> Connection<N> {
   pub fn from_io(io: Io) -> Self {
     Self {
       io,
-      ids: IdAlloc { next: 4 },
+      ids: IdAlloc::new(),
       fds: FdQueue::new(),
       rx: Rx::new(),
     }

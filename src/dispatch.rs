@@ -14,11 +14,18 @@ pub trait EventHandler {
   fn handle_event(&mut self, cx: &mut Ctx<'_>, msg: Message<'_>) -> Result<(), WireError>;
 }
 
-pub(crate) fn check_display_err(msg: &Message<'_>) -> Result<(), WireError> {
-  if msg.header.object_id == DISPLAY_ID && msg.header.opcode == wl_display::event::ERROR {
-    Err(WireError::Protocol(ProtocolError::parse(msg)?))
-  } else {
-    Ok(())
+/// Handle events addressed to `wl_display` itself.
+pub(crate) fn handle_display_event(cx: &mut Ctx<'_>, msg: &Message<'_>) -> Result<bool, WireError> {
+  if msg.header.object_id != DISPLAY_ID {
+    return Ok(false);
+  }
+  match msg.header.opcode {
+    wl_display::event::ERROR => Err(WireError::Protocol(ProtocolError::parse(msg)?)),
+    wl_display::event::DELETE_ID => {
+      cx.release_id(msg.args().u32()?);
+      Ok(true)
+    }
+    _ => Ok(false),
   }
 }
 
@@ -30,7 +37,9 @@ pub fn dispatch_pending<const N: usize, H: EventHandler>(
   let (rx, mut cx) = conn.split();
   let mut count = 0;
   while let Some(msg) = rx.next_message()? {
-    check_display_err(&msg)?;
+    if handle_display_event(&mut cx, &msg)? {
+      continue;
+    }
     handler.handle_event(&mut cx, msg)?;
     count += 1;
   }

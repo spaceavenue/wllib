@@ -1,4 +1,4 @@
-use crate::dispatch::{EventHandler, check_display_err};
+use crate::dispatch::{EventHandler, handle_display_event};
 use crate::error::WireError;
 use crate::protocols::wl_callback::{self, SYNC_CALLBACK_ID};
 use crate::protocols::wl_display::{self, DISPLAY_ID};
@@ -59,7 +59,9 @@ pub fn crawl<const N: usize, H: GlobalHandler + EventHandler>(
     {
       let (rx, mut cx) = conn.split();
       while let Some(msg) = rx.next_message()? {
-        check_display_err(&msg)?;
+        if handle_display_event(&mut cx, &msg)? {
+          continue;
+        }
         let h = msg.header;
         if h.object_id == REGISTRY_ID && h.opcode == wl_registry::event::GLOBAL {
           let mut r = msg.args();
