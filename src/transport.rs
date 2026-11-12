@@ -64,6 +64,7 @@ impl<const N: usize> FdQueue<N> {
       return None;
     }
     let fd = self.slots.get_mut(self.head)?.take();
+    self.head = (self.head + 1) % N;
     self.len -= 1;
     fd
   }

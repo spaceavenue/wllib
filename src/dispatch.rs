@@ -16,7 +16,7 @@ pub trait EventHandler {
 
 pub(crate) fn check_display_err(msg: &Message<'_>) -> Result<(), WireError> {
   if msg.header.object_id == DISPLAY_ID && msg.header.opcode == wl_display::event::ERROR {
-    Err(WireError::Protocol(ProtocolError::parse(&msg)?))
+    Err(WireError::Protocol(ProtocolError::parse(msg)?))
   } else {
     Ok(())
   }

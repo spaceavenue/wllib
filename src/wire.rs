@@ -16,7 +16,7 @@ use core::ffi::CStr;
 pub const HEADER_LEN: usize = 8;
 
 /// Errors that may be produced while message parsing.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MessageError {
   /// Size < 8 or not a multiple of 4
   BadSize,
@@ -54,7 +54,7 @@ pub fn next_message(buf: &[u8]) -> Result<Option<(Message<'_>, &[u8])>, MessageE
 }
 
 /// 8-byte message header.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Header {
   pub object_id: u32,
   pub opcode: u16,
