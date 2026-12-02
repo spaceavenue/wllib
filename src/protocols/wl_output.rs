@@ -1,6 +1,5 @@
-//! `wl_output`. This project only binds it to learn `output_id`s and doesn't currently use any of
-//! its own events, but the constants are here for when that changes (e.g. reacting to
-//! hotplug/mode-change events).
+//! `wl_output`.
+
 pub mod request {
   pub const RELEASE: u16 = 0; // since v3
 }

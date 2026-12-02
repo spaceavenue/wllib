@@ -1,4 +1,5 @@
-//! `wl_display` — the core global object, always object id 1. Frozen at version 1 forever.
+//! `wl_display`.
+
 pub mod request {
   pub const SYNC: u16 = 0;
   pub const GET_REGISTRY: u16 = 1;

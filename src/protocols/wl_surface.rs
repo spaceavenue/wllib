@@ -1,4 +1,5 @@
-//! `wl_surface`
+//! `wl_surface`.
+
 pub mod request {
   pub const DESTROY: u16 = 0;
   pub const ATTACH: u16 = 1;

@@ -1,4 +1,5 @@
-//! `zwlr_layer_shell_v1` — <https://wayland.app/protocols/wlr-layer-shell-unstable-v1>
+//! `zwlr_layer_shell_v1`.
+
 pub mod request {
   pub const GET_LAYER_SURFACE: u16 = 0;
   pub const DESTROY: u16 = 1;

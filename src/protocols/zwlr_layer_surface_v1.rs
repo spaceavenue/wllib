@@ -1,4 +1,5 @@
-//! `zwlr_layer_surface_v1` — created via `zwlr_layer_shell_v1::get_layer_surface`.
+//! `zwlr_layer_surface_v1`.
+
 pub mod request {
   pub const SET_SIZE: u16 = 0;
   pub const SET_ANCHOR: u16 = 1;

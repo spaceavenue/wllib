@@ -1,5 +1,5 @@
-//! `wl_callback` — returned by `wl_display::sync` and `wl_surface::frame`. No requests; frozen at
-//! version 1.
+//! `wl_callback`.
+
 pub mod event {
   pub const DONE: u16 = 0;
 }

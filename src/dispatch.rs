@@ -1,15 +1,15 @@
 use crate::error::{ProtocolError, WireError};
+use crate::protocols::wl_callback;
 use crate::protocols::wl_display::{self, DISPLAY_ID};
 use crate::transport::{Connection, Ctx};
-use crate::wire::Message;
+use crate::wire::{Message, Writer};
 
 /// Implement to receive protocol events once the registry crawl is done.
 ///
 /// `msg` contains the connection's borrowed receive buffer. Read through it using
-/// ['Message::args'].
+/// [`Message::args`].
 ///
-/// `cx` allows sending requests, allocating ids and taking received FDs while
-/// `msg` is borrowed.
+/// `cx` allows sending requests, allocating ids and taking received FDs while `msg` is borrowed.
 pub trait EventHandler {
   fn handle_event(&mut self, cx: &mut Ctx<'_>, msg: Message<'_>) -> Result<(), WireError>;
 }
@@ -56,6 +56,39 @@ pub fn dispatch_once<const N: usize, H: EventHandler>(
   loop {
     if dispatch_pending(conn, handler)? > 0 {
       return Ok(());
+    }
+    conn.fill()?;
+  }
+}
+
+/// Send a `wl_display::sync` and dispatch events until the compositor answers it.
+///
+/// Once this returns, the compositor will have handled every request sent before the call. Any
+/// events generated will have been passed to `handler`. This can be used to learn whether a request
+/// was accepted or an intial burst of events has ended, for example.
+///
+/// Events buffered after the answer stay queued for the next dispatch call.
+pub fn roundtrip<const N: usize, H: EventHandler>(
+  conn: &mut Connection<N>,
+  handler: &mut H,
+) -> Result<(), WireError> {
+  let callback_id = conn.alloc_id()?;
+  let mut w = Writer::<12>::new(DISPLAY_ID, wl_display::request::SYNC);
+  w.u32(callback_id);
+  conn.send(w.finish()?, &[])?;
+
+  loop {
+    {
+      let (rx, mut cx) = conn.split();
+      while let Some(msg) = rx.next_message()? {
+        if handle_display_event(&mut cx, &msg)? {
+          continue;
+        }
+        if msg.header.object_id == callback_id && msg.header.opcode == wl_callback::event::DONE {
+          return Ok(());
+        }
+        handler.handle_event(&mut cx, msg)?;
+      }
     }
     conn.fill()?;
   }

@@ -6,8 +6,9 @@ use crate::protocols::wl_registry::{self, REGISTRY_ID};
 use crate::transport::{Connection, Ctx};
 use crate::wire::Writer;
 
-/// Implement to receive each advertised global during [`crawl`]. For e.g., match on `interface` and
-/// for the ones you want, call `cx.alloc_id()` and [`bind`] to claim it.
+/// Implement to receive each advertised global during [`crawl`].
+/// Example implementation: match on `interface` and call [`Connection::alloc_id()`] and [`bind`] to
+/// claim the ones you want.
 pub trait GlobalHandler {
   fn on_global(
     &mut self,
@@ -34,12 +35,15 @@ pub fn bind(
   cx.send(w.finish()?, &[])
 }
 
-/// Clamp a desired bind version down to what the compositor actually advertised.
+/// Clamp a desired bind version down to what the compositor advertised.
 #[must_use]
 pub fn clamp_version(wanted: u32, advertised: u32) -> u32 {
   wanted.min(advertised)
 }
 
+/// Crawl the registry to receive globals advertised by the compositor.
+/// Globals are sent to `[GlobalHandler::on_global]`.
+/// Any interleaved events are sent to `[EventHandler::handle_event]`.
 pub fn crawl<const N: usize, H: GlobalHandler + EventHandler>(
   conn: &mut Connection<N>,
   handler: &mut H,

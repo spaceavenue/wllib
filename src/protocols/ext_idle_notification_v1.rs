@@ -1,3 +1,5 @@
+//!`ext_idle_notification_v1`.
+
 pub mod request {
   pub const DESTROY: u16 = 0;
 }

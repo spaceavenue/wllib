@@ -19,6 +19,7 @@ const DEFAULT_RX_CAP: usize = 4096;
 const MAX_FDS: usize = 28;
 const MAX_ID: u32 = 0xfeff_ffff;
 
+/// A queue for `[OwnedFd]`s sent or received from the compositor.
 pub struct FdQueue<const N: usize> {
   slots: [Option<OwnedFd>; N],
   head: usize,
@@ -77,11 +78,13 @@ impl<const N: usize> Default for FdQueue<N> {
   }
 }
 
+/// Holds the FD to the Wayland socket.
 pub struct Io {
   socket_fd: OwnedFd,
 }
 
 impl Io {
+  /// Connect to the Wayland socket at `socket_path`.
   pub fn connect(socket_path: &str) -> Result<Self, WireError> {
     let addr = SocketAddrUnix::new(socket_path).map_err(|_| WireError::InvalidPath)?;
 
@@ -98,11 +101,20 @@ impl Io {
     Ok(Self { socket_fd })
   }
 
+  /// Initialize [`Self`] using the given `fd`.
+  /// Note that this doesn't do anything on it's own. To actually connect to the Wayland server, use
+  /// [`Self::connect`] with the path to the socket.
   #[must_use]
   pub fn from_fd(fd: OwnedFd) -> Self {
     Self { socket_fd: fd }
   }
 
+  /// Send a message to the Wayland server.
+  ///
+  /// Construct a message via a [`wire::Writer`]. Use [`wire::Writer::finish`] to
+  /// get `bytes`.
+  ///
+  /// Leave `fds` empty if your message does not need to send one.
   pub fn send(&self, bytes: &[u8], fds: &[BorrowedFd<'_>]) -> Result<(), WireError> {
     if fds.len() > MAX_FDS {
       return Err(WireError::TooManyFds);
@@ -132,6 +144,12 @@ impl Io {
     Ok(())
   }
 
+  /// Receive a message from the Wayland server.
+  ///
+  /// The message is read into `buf` as raw bytes. Use `[wire::Message::args]` to
+  /// construct a `[wire::Reader]` for parsing the required data out of it.
+  ///
+  /// Received `fds` are put inside the [`FdQueue`].
   pub fn recv(&self, buf: &mut [u8], fds: &mut FdQueue<MAX_FDS>) -> Result<usize, WireError> {
     let mut iov = [IoSliceMut::new(buf)];
     let mut space = [MaybeUninit::uninit(); cmsg_space!(ScmRights(MAX_FDS))];
@@ -250,8 +268,8 @@ pub struct IdAlloc {
 }
 
 impl IdAlloc {
-  /// Ids 1 (`wl_display`), 2 (`wl_registry`) and 3 (registry-crawl sync callback) are reserved by
-  /// [`crate::registry::crawl`] so allocation starts at 4.
+  /// Create a new Id allocator. Ids 1 (`wl_display`), 2 (`wl_registry`) and 3 (registry-crawl sync
+  /// callback) are reserved by [`crate::registry::crawl`] so allocation starts at 4.
   #[must_use]
   pub const fn new() -> Self {
     Self {

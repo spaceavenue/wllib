@@ -1,4 +1,5 @@
-//! `wl_registry` — created via `wl_display::get_registry`.
+//! `wl_registry`.
+
 pub mod request {
   pub const BIND: u16 = 0;
 }

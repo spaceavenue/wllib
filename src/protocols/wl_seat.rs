@@ -1,4 +1,5 @@
-//! `wl_seat`: advertises available input devices.
+//! `wl_seat`.
+
 pub mod request {
   pub const GET_POINTER: u16 = 0;
   pub const GET_KEYBOARD: u16 = 1;

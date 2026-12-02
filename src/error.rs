@@ -2,16 +2,17 @@
 
 use crate::wire::{Message, MessageError};
 
-/// A failed syscall, captured with `errno` at the point of failure.
-///
-/// `call` is a fixed `&'static str` naming the syscall (e.g. `"socket"`).
+/// A failed syscall.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SysError {
+  /// A fixed name for the failing syscall (e.g. `"socket"`).
   pub call: &'static str,
+  /// The OS-provided error number/return code the syscall failed with.
   pub errno: i32,
 }
 
 impl SysError {
+  /// Constructs [`Self`] for a `call` with a given `err`.
   #[must_use]
   pub fn from_errno(call: &'static str, err: rustix::io::Errno) -> Self {
     Self {
@@ -21,6 +22,7 @@ impl SysError {
   }
 }
 
+/// An extension trait to construct a [`WireError::Sys`] from a [`rustix::io::Errno`].
 pub trait SysResultExt<T> {
   fn syserr(self, call: &'static str) -> Result<T, WireError>;
 }
@@ -32,22 +34,22 @@ impl<T> SysResultExt<T> for Result<T, rustix::io::Errno> {
   }
 }
 
-/// Max length of a message body we'll keep for diagnostics. Longer messages are truncated rather
-/// than allocated.
+/// Max length of a message body kept for diagnostics. Longer messages are truncated.
 pub const MESSAGE_CAP: usize = 128;
 
-/// A parsed `wl_display::error` event: which object misbehaved, the protocol-defined error code,
-/// and the compositor's human-readable explanation.
+/// A parsed `wl_display::error` event.
 #[derive(Clone, Copy, Debug)]
 pub struct ProtocolError {
+  /// Misbehaving object's ID.
   pub object_id: u32,
+  /// Protocol-defined error code.
   pub code: u32,
   message: [u8; MESSAGE_CAP],
   message_len: usize,
 }
 
 impl ProtocolError {
-  pub fn parse(msg: &Message<'_>) -> Result<Self, MessageError> {
+  pub(crate) fn parse(msg: &Message<'_>) -> Result<Self, MessageError> {
     let mut r = msg.args();
     let object_id = r.u32()?;
     let code = r.u32()?;
@@ -70,7 +72,7 @@ impl ProtocolError {
     })
   }
 
-  /// The compositor's explanation truncated to [`MESSAGE_CAP`] bytes.
+  /// The compositor's explanation as an `&str`, truncated to [`MESSAGE_CAP`] bytes.
   #[must_use]
   pub fn message(&self) -> &str {
     self
@@ -109,7 +111,7 @@ pub enum WireError {
   TooManyFds,
   /// The compositor sent more file descriptors than the queue holds.
   FdOverflow,
-  /// The client-side object id space is exhausted. Ids are never recycled.
+  /// No released id is available for reuse and the client-side object id space is exhausted.
   IdsExhausted,
   /// The compositor closed the connection (`recv` returned EOF).
   ConnectionClosed,

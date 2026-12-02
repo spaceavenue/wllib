@@ -1,4 +1,5 @@
-//! `zwlr_gamma_control_v1` — created via `zwlr_gamma_control_manager_v1::get_gamma_control`.
+//! `zwlr_gamma_control_v1`.
+
 pub mod request {
   pub const SET_GAMMA: u16 = 0;
   pub const DESTROY: u16 = 1;
