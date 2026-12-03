@@ -1,6 +1,6 @@
 use crate::error::{ProtocolError, WireError};
-use crate::protocols::wl_callback;
-use crate::protocols::wl_display::{self, DISPLAY_ID};
+use crate::object::DISPLAY_ID;
+use crate::protocols::{wl_callback, wl_display};
 use crate::transport::{Connection, Ctx};
 use crate::wire::{Message, Writer};
 

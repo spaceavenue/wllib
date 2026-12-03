@@ -28,6 +28,8 @@ pub enum MessageError {
   TrailingData,
   /// Writer capacity exceeded.
   Overflow,
+  /// The message expected a file descriptor but none came.
+  MissingFd,
 }
 
 fn pad4(n: usize) -> Result<usize, MessageError> {
@@ -51,6 +53,34 @@ pub fn next_message(buf: &[u8]) -> Result<Option<(Message<'_>, &[u8])>, MessageE
 
   let body = msg.get(HEADER_LEN..).ok_or(MessageError::BadSize)?;
   Ok(Some((Message { header, body }, rest)))
+}
+
+/// A fixed-point value in 24.8 format.
+///
+/// This has a sign bit, 23 bits of integer precision and 8 bits of decimal precision.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Fixed(i32);
+
+impl Fixed {
+  /// Get the underlying `i32` value.
+  pub const fn raw(self) -> i32 {
+    self.0
+  }
+
+  /// Create a fixed-point value from a raw `i32`.
+  pub const fn from_raw(fixed: i32) -> Self {
+    Self(fixed)
+  }
+
+  /// Convert the fixed-point value to an `i32`. Rounds towards negative infinity.
+  pub const fn to_int(self) -> i32 {
+    self.0 >> 8
+  }
+
+  /// Convert an `i32` to a fixed-point value.
+  pub const fn from_int(val: i32) -> Self {
+    Self(val << 8)
+  }
 }
 
 /// 8-byte message header.
@@ -97,7 +127,7 @@ impl Header {
   }
 }
 
-/// Outgoing wire message. Constructed via a `Writer`.
+/// A wire message borrowed from the receive buffer.
 #[derive(Copy, Clone)]
 pub struct Message<'a> {
   pub header: Header,
@@ -105,14 +135,14 @@ pub struct Message<'a> {
 }
 
 impl<'a> Message<'a> {
-  /// Read arguments from a `Message` via a `Reader`.
+  /// Create a [`Reader`] to read arguments from a [`Message`].
   #[must_use]
   pub fn args(&self) -> Reader<'a> {
     Reader { buf: self.body }
   }
 }
 
-/// A cursor for reading values from an array.
+/// A cursor for reading values from raw message bytes.
 #[derive(Copy, Clone)]
 pub struct Reader<'a> {
   buf: &'a [u8],
@@ -142,6 +172,11 @@ impl<'a> Reader<'a> {
     self.u32().map(u32::cast_signed)
   }
 
+  /// Reads a `fixed` from the message.
+  pub fn fixed(&mut self) -> Result<Fixed, MessageError> {
+    self.i32().map(Fixed::from_raw)
+  }
+
   /// Reads an `array` from the message.
   pub fn array(&mut self) -> Result<&'a [u8], MessageError> {
     let len = self.u32()? as usize;
@@ -149,7 +184,7 @@ impl<'a> Reader<'a> {
     data.get(..len).ok_or(MessageError::Truncated)
   }
 
-  /// Returns either a `string` (as `Ok(&str)`), a "null/empty" `string` (as `Ok(None)`) or an error
+  /// Returns either a `string` (as `Ok(&str)`), a "null" `string` (as `Ok(None)`) or an error
   /// if the `string` is invalid.
   /// Useful when not receiving a `string` is acceptable, for instance.
   pub fn opt_str(&mut self) -> Result<Option<&'a str>, MessageError> {
@@ -176,6 +211,7 @@ impl<'a> Reader<'a> {
     self.opt_str()?.ok_or(MessageError::BadString)
   }
 
+  /// Finish reading the buffer. Returns an error if there is data left to be read.
   pub fn finish(&mut self) -> Result<(), MessageError> {
     if self.buf.is_empty() {
       Ok(())
@@ -271,6 +307,11 @@ impl<const N: usize> Writer<N> {
     self.u32(v.cast_unsigned())
   }
 
+  /// Writes a `fixed` to the message.
+  pub fn fixed(&mut self, v: Fixed) -> &mut Self {
+    self.i32(v.0)
+  }
+
   /// Writes an `array` to the message.
   pub fn array(&mut self, data: &[u8]) -> &mut Self {
     self.bytes_arg(data, false)
@@ -290,9 +331,18 @@ impl<const N: usize> Writer<N> {
     self.bytes_arg(data.to_bytes(), true)
   }
 
-  /// Writes an "empty" `string` to the message.
+  /// Writes a "null string" `string` to the message.
   pub fn null_str(&mut self) -> &mut Self {
     self.u32(0)
+  }
+
+  /// Writes a `string` to the message if `data` is `Some`, or a "null string" `string` if it is
+  /// `None`.
+  pub fn opt_str(&mut self, data: Option<&str>) -> &mut Self {
+    let Some(data) = data else {
+      return self.null_str();
+    };
+    self.str(data)
   }
 
   /// Finish writing the message. Returns the message as a slice, or the error caught thus far (if

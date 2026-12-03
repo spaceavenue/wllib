@@ -1,8 +1,7 @@
 use crate::dispatch::{EventHandler, handle_display_event};
 use crate::error::WireError;
-use crate::protocols::wl_callback::{self, SYNC_CALLBACK_ID};
-use crate::protocols::wl_display::{self, DISPLAY_ID};
-use crate::protocols::wl_registry::{self, REGISTRY_ID};
+use crate::object::{DISPLAY_ID, Id, Interface, REGISTRY_ID, SYNC_CALLBACK_ID};
+use crate::protocols::{wl_callback, wl_display, wl_registry};
 use crate::transport::{Connection, Ctx};
 use crate::wire::Writer;
 
@@ -17,6 +16,24 @@ pub trait GlobalHandler {
     interface: &str,
     version: u32,
   ) -> Result<(), WireError>;
+}
+
+/// Binds and send a `wl_registry::bind(name, interface, version, new_id)` request for a typed
+/// object implementing [`Interface`].
+///
+/// # Errors
+///
+/// This function can error if allocating an ID or the bind call fails.
+pub fn bind_typed<I: Interface>(
+  cx: &mut Ctx<'_>,
+  name: u32,
+  advertised: u32,
+  wanted: u32,
+) -> Result<(Id<I>, u32), WireError> {
+  let version = clamp_version(wanted, advertised).min(I::VERSION);
+  let id = Id::from_raw(cx.alloc()?);
+  bind(cx, name, I::NAME, version, id.raw())?;
+  Ok((id, version))
 }
 
 /// Build and send a `wl_registry::bind(name, interface, version, new_id)` request.

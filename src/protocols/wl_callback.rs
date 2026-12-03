@@ -4,4 +4,4 @@ pub mod event {
   pub const DONE: u16 = 0;
 }
 
-pub const SYNC_CALLBACK_ID: u32 = 3;
+pub use crate::object::SYNC_CALLBACK_ID;

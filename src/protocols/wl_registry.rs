@@ -9,4 +9,4 @@ pub mod event {
   pub const GLOBAL_REMOVE: u16 = 1;
 }
 
-pub const REGISTRY_ID: u32 = 2;
+pub use crate::object::REGISTRY_ID;

@@ -3,6 +3,7 @@
 
 pub mod dispatch;
 pub mod error;
+pub mod object;
 pub mod protocols;
 pub mod registry;
 pub mod transport;

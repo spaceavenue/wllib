@@ -10,4 +10,4 @@ pub mod event {
   pub const DELETE_ID: u16 = 1;
 }
 
-pub const DISPLAY_ID: u32 = 1;
+pub use crate::object::DISPLAY_ID;
