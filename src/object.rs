@@ -1,13 +1,19 @@
+//! Typed Object Id definition.
+//!
+//! This module has the [`Interface`], which is supposed to represent a Wayland protocol interface.
+//! The trait holds the name and the max documented version of the interface.
+//!
+//! In the bindings, a "marker" type implements this and also implements a `Requests` trait, which
+//! then allows the user to use an `Id<Marker>` to send requests on the server.
+
 use core::fmt::Debug;
 use core::hash::Hash;
 use core::marker::PhantomData;
 
+use crate::protocols::wl_display::WlDisplay;
+
 /// The well-known, fixed ID for the `wl_display` object.
-pub const DISPLAY_ID: u32 = 1;
-/// The well-known, fixed ID for the `wl_registry` object.
-pub const REGISTRY_ID: u32 = 2;
-/// The well-known, fixed ID for the `wl_callback` object.
-pub const SYNC_CALLBACK_ID: u32 = 3;
+pub(crate) const DISPLAY_ID: Id<WlDisplay> = Id::from_raw(1);
 
 /// Defines a Wayland protocol interface.
 pub trait Interface {
@@ -26,11 +32,13 @@ pub struct Id<I> {
 
 impl<I> Id<I> {
   /// Returns the raw id.
+  #[must_use]
   pub const fn raw(self) -> u32 {
     self.id
   }
 
   /// Get the underlying id. Returns `0` if `id == None`.
+  #[must_use]
   pub const fn option_raw(id: Option<Id<I>>) -> u32 {
     let Some(id) = id else {
       return 0;
@@ -39,6 +47,7 @@ impl<I> Id<I> {
   }
 
   /// Create a new object id from a raw `id`.
+  #[must_use]
   pub const fn from_raw(id: u32) -> Self {
     Self {
       id,
@@ -47,6 +56,7 @@ impl<I> Id<I> {
   }
 
   /// Create a new object id from a raw `id`. Returns `None` if `id == 0`.
+  #[must_use]
   pub const fn try_from_raw(id: u32) -> Option<Id<I>> {
     if id == 0 {
       return None;

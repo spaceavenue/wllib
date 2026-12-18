@@ -1,18 +1,37 @@
 #![forbid(unsafe_code)]
-#![deny(clippy::indexing_slicing)]
 #![deny(clippy::arithmetic_side_effects)]
 
 //! Wire-format encoding/decoding for the Wayland protocol.
 //!
 //! Message format:
-//!     4-byte sender/target object id
-//!     2-byte opcode
-//!     2-byte message size, including 8-byte header
-//!     argument data, padded to 4-byte alignment
+//!  - 4-byte sender/target object id
+//!  - 2-byte opcode
+//!  - 2-byte message size, including 8-byte header
+//!  - argument data, padded to 4-byte alignment
+//!
 //! All integers are native-endian.
-
+//!
+//! Without an allocator, strings and arrays must be statically sized. The generated bindings for
+//! protocols operate on *total* sizes of 260 bytes for both strings and arrays. Subtracting the 4
+//! byte length prefix gives 256 bytes for arrays and 255 bytes for strings (1 byte NUL terminator).
+//!
+//! To get over this limitation, you may use these methods (as the bindings do) to handwrite the
+//! requests.
+//!
+//! Some requirements as defined by Wayland:
+//!
+//! For strings:
+//!   - must start with a 4 byte length prefix describing itself, data and padding length (we
+//!     calculate it and pad the input)
+//!   - must be NUL (`\0`) terminated (we guarantee this)
+//!   - must not include a stray NUL in the middle of the string (we guarantee this)
+//!   - must be padded to a 4-byte alignment (we guarantee this)
+//!
+//! For arrays:
+//!   - The same as a string without the NUL requirements.
 use core::ffi::CStr;
 
+/// The length of a message header.
 pub const HEADER_LEN: usize = 8;
 
 /// Errors that may be produced while message parsing.
@@ -32,6 +51,23 @@ pub enum MessageError {
   MissingFd,
 }
 
+impl MessageError {
+  /// The help text for a [`MessageError`] variant.
+  #[must_use]
+  pub fn help(self) -> &'static str {
+    match self {
+      MessageError::BadSize => "bad message size: size < 8 or not a multiple of 4",
+      MessageError::Truncated => "truncated message: argument runs past end of message body",
+      MessageError::BadString => {
+        "malformed string argument: no NUL, interior NUL, bad UTF-8 or null where non-null required"
+      }
+      MessageError::TrailingData => "unconsumed message bytes: unread bytes after last argument",
+      MessageError::Overflow => "buffer overflow: writer capacity exceeded",
+      MessageError::MissingFd => "expected fd: message expected a file descriptor but none came",
+    }
+  }
+}
+
 fn pad4(n: usize) -> Result<usize, MessageError> {
   n.checked_add(3)
     .map(|v| v & !3)
@@ -39,9 +75,13 @@ fn pad4(n: usize) -> Result<usize, MessageError> {
 }
 
 /// Get the next complete `Message` from `buf`, along with the rest of the `buf`.
-/// `Ok(None)` signifies there are no complete messages yet, an an error signifies a malformed
-/// buffer/header.
-pub fn next_message(buf: &[u8]) -> Result<Option<(Message<'_>, &[u8])>, MessageError> {
+///
+/// `Ok(None)` signifies lack of complete messages.
+///
+/// # Errors
+///
+/// Returns an error if the buffer/header is malformed.
+pub(crate) fn next_message(buf: &[u8]) -> Result<Option<(Message<'_>, &[u8])>, MessageError> {
   let Some(&hdr) = buf.first_chunk::<HEADER_LEN>() else {
     return Ok(None);
   };
@@ -63,21 +103,25 @@ pub struct Fixed(i32);
 
 impl Fixed {
   /// Get the underlying `i32` value.
+  #[must_use]
   pub const fn raw(self) -> i32 {
     self.0
   }
 
   /// Create a fixed-point value from a raw `i32`.
+  #[must_use]
   pub const fn from_raw(fixed: i32) -> Self {
     Self(fixed)
   }
 
   /// Convert the fixed-point value to an `i32`. Rounds towards negative infinity.
+  #[must_use]
   pub const fn to_int(self) -> i32 {
     self.0 >> 8
   }
 
   /// Convert an `i32` to a fixed-point value.
+  #[must_use]
   pub const fn from_int(val: i32) -> Self {
     Self(val << 8)
   }
@@ -86,13 +130,20 @@ impl Fixed {
 /// 8-byte message header.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Header {
+  /// The object Id of the sender / receiver.
   pub object_id: u32,
+  /// The request / event opcode.
   pub opcode: u16,
+  /// The size of the message (including the header).
   pub size: u16,
 }
 
 impl Header {
-  /// Decode a `Header` out of the given bytes.
+  /// Decode a [`Header`] out of the given bytes.
+  ///
+  /// # Errors
+  ///
+  /// Returns an error if the size is < 8 or not a multiple of four.
   pub fn decode(buf: [u8; HEADER_LEN]) -> Result<Self, MessageError> {
     let object_id = u32::from_ne_bytes([buf[0], buf[1], buf[2], buf[3]]);
     let next_word = u32::from_ne_bytes([buf[4], buf[5], buf[6], buf[7]]);
@@ -117,6 +168,8 @@ impl Header {
     out[4..].copy_from_slice(&next_word.to_ne_bytes());
     out
   }
+
+  /// Create a new message header for the given `object_id` and `opcode`, with the given `size`.
   #[must_use]
   pub fn new(object_id: u32, opcode: u16, size: u16) -> Self {
     Self {
@@ -130,6 +183,7 @@ impl Header {
 /// A wire message borrowed from the receive buffer.
 #[derive(Copy, Clone)]
 pub struct Message<'a> {
+  /// The header of this message.
   pub header: Header,
   body: &'a [u8],
 }
@@ -159,6 +213,10 @@ impl<'a> Reader<'a> {
   }
 
   /// Reads an `u32` from the message.
+  ///
+  /// # Errors
+  ///
+  /// Returns an error if the message is truncated.
   pub fn u32(&mut self) -> Result<u32, MessageError> {
     let bytes = self
       .take(4)?
@@ -168,25 +226,41 @@ impl<'a> Reader<'a> {
   }
 
   /// Reads an `i32` from the message.
+  ///
+  /// # Errors
+  ///
+  /// Returns an error if the message is truncated.
   pub fn i32(&mut self) -> Result<i32, MessageError> {
     self.u32().map(u32::cast_signed)
   }
 
   /// Reads a `fixed` from the message.
+  ///
+  /// # Errors
+  ///
+  /// Returns an error if the message is truncated.
   pub fn fixed(&mut self) -> Result<Fixed, MessageError> {
     self.i32().map(Fixed::from_raw)
   }
 
   /// Reads an `array` from the message.
+  ///
+  /// # Errors
+  ///
+  /// Returns an error if the message is truncated.
   pub fn array(&mut self) -> Result<&'a [u8], MessageError> {
     let len = self.u32()? as usize;
     let data = self.take(pad4(len)?)?;
     data.get(..len).ok_or(MessageError::Truncated)
   }
 
-  /// Returns either a `string` (as `Ok(&str)`), a "null" `string` (as `Ok(None)`) or an error
-  /// if the `string` is invalid.
-  /// Useful when not receiving a `string` is acceptable, for instance.
+  /// Returns either a `string` (as `Ok(&str)`), a "null" `string` (as `Ok(None)`).
+  ///
+  /// Useful when not receiving a `string` is acceptable.
+  ///
+  /// # Errors
+  ///
+  /// Returns an error if the `string` is invalid.
   pub fn opt_str(&mut self) -> Result<Option<&'a str>, MessageError> {
     let len = self.u32()? as usize;
     if len == 0 {
@@ -206,12 +280,20 @@ impl<'a> Reader<'a> {
       .map_err(|_| MessageError::BadString)
   }
 
-  /// Returns either a `string` or an error if the `string` is invalid.
+  /// Reads a `string` from the message.
+  ///
+  /// # Errors
+  ///
+  /// Returns an error if the `string` is invalid.
   pub fn str(&mut self) -> Result<&'a str, MessageError> {
     self.opt_str()?.ok_or(MessageError::BadString)
   }
 
-  /// Finish reading the buffer. Returns an error if there is data left to be read.
+  /// Finish reading the buffer.
+  ///
+  /// # Errors
+  ///
+  /// Returns an error if there is data left to be read.
   pub fn finish(&mut self) -> Result<(), MessageError> {
     if self.buf.is_empty() {
       Ok(())
@@ -221,8 +303,9 @@ impl<'a> Reader<'a> {
   }
 }
 
-/// Fixed capacity `Message` encoder. Errors are only surfaced by `finish()`, which allows for
-/// chaining writes.
+/// Fixed capacity `Message` encoder.
+///
+/// Writes can be chained since errors are only returned by [`Writer::finish`].
 pub struct Writer<const N: usize> {
   buf: [u8; N],
   len: usize,
@@ -336,7 +419,7 @@ impl<const N: usize> Writer<N> {
     self.u32(0)
   }
 
-  /// Writes a `string` to the message if `data` is `Some`, or a "null string" `string` if it is
+  /// Writes a `string` to the message if `data` is `Some`, or a "null" `string` if it is
   /// `None`.
   pub fn opt_str(&mut self, data: Option<&str>) -> &mut Self {
     let Some(data) = data else {
@@ -347,6 +430,10 @@ impl<const N: usize> Writer<N> {
 
   /// Finish writing the message. Returns the message as a slice, or the error caught thus far (if
   /// any).
+  ///
+  /// # Errors
+  ///
+  /// Returns any errors that have been caught while writing.
   pub fn finish(&mut self) -> Result<&[u8], MessageError> {
     if let Some(e) = self.err {
       return Err(e);

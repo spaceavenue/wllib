@@ -1,14 +1,35 @@
-use crate::dispatch::{EventHandler, handle_display_event};
+//! Methods related to `wl_registry` requests and events handling.
+//!
+//! `wl_registry` serves as the interface for registering "global" Ids for objects with the server.
+//! Only once an Id is registered can we actually start doing things with an object, like sending
+//! requests and receiving events.
+//!
+//! This module sees to it that said Ids are allocated properly and returned to the user. The core
+//! means of doing this are [`GlobalHandler`] trait by implementing its
+//! [`GlobalHandler::on_global`] method, and the [`bind`] and [`bind_typed`] methods which do the
+//! actual object Id binding.
+//!
+//! The difference between the two bind methods is that [`bind`] operates on "raw" Ids, which are
+//! just u32 values. They were used in v0.1.0 of this library and have been largely superseded by
+//! the "typed" [`Id`]s that [`bind_typed`] operated on that are generated programatically at
+//! compile time. It is recommended you use the new API, but we won't judge.
+
+use crate::dispatch::{EventHandler, roundtrip};
 use crate::error::WireError;
-use crate::object::{DISPLAY_ID, Id, Interface, REGISTRY_ID, SYNC_CALLBACK_ID};
-use crate::protocols::{wl_callback, wl_display, wl_registry};
+use crate::object::{Id, Interface};
+use crate::protocols::wl_registry;
+use crate::protocols::wl_registry::{Event, WlRegistry};
 use crate::transport::{Connection, Ctx};
 use crate::wire::Writer;
 
 /// Implement to receive each advertised global during [`crawl`].
-/// Example implementation: match on `interface` and call [`Connection::alloc_id()`] and [`bind`] to
-/// claim the ones you want.
 pub trait GlobalHandler {
+  /// Receive advertised global objects after a `wl_registry::crawl`. See [`crawl`] to send the
+  /// request itself.
+  ///
+  /// Example implementation: match on `interface` and call [`bind_typed`] to claim the ones you
+  /// want.
+  #[allow(clippy::missing_errors_doc)]
   fn on_global(
     &mut self,
     cx: &mut Ctx<'_>,
@@ -18,36 +39,44 @@ pub trait GlobalHandler {
   ) -> Result<(), WireError>;
 }
 
-/// Binds and send a `wl_registry::bind(name, interface, version, new_id)` request for a typed
-/// object implementing [`Interface`].
+/// Binds and send a `wl_registry::bind` request for a typed object implementing [`Interface`].
+///
+/// The version used to actually bind the object is also returned in case version-specific behaviour
+/// is desired.
 ///
 /// # Errors
 ///
-/// This function can error if allocating an ID or the bind call fails.
+/// Returns an error if allocating an Id or the `wl_registry::bind` request fails.
 pub fn bind_typed<I: Interface>(
   cx: &mut Ctx<'_>,
+  registry: Id<WlRegistry>,
   name: u32,
   advertised: u32,
   wanted: u32,
 ) -> Result<(Id<I>, u32), WireError> {
-  let version = clamp_version(wanted, advertised).min(I::VERSION);
+  let version = wanted.min(advertised).min(I::VERSION);
   let id = Id::from_raw(cx.alloc()?);
-  bind(cx, name, I::NAME, version, id.raw())?;
+  bind(cx, registry, name, I::NAME, version, id.raw())?;
   Ok((id, version))
 }
 
-/// Build and send a `wl_registry::bind(name, interface, version, new_id)` request.
+/// Build and send a `wl_registry::bind` request.
 ///
-/// `version` should already be clamped to what the compositor advertised — see
+/// `version` should already be clamped to what the compositor advertised. See
 /// [`clamp_version`].
+///
+/// # Errors
+///
+/// This function can error if the `wl_registry::bind` request fails.
 pub fn bind(
   cx: &Ctx<'_>,
+  registry: Id<WlRegistry>,
   name: u32,
   interface: &str,
   version: u32,
   new_id: u32,
 ) -> Result<(), WireError> {
-  let mut w = Writer::<128>::new(REGISTRY_ID, wl_registry::request::BIND);
+  let mut w = Writer::<128>::new(registry.raw(), wl_registry::request::BIND);
   w.u32(name).str(interface).u32(version).u32(new_id);
   cx.send(w.finish()?, &[])
 }
@@ -58,49 +87,49 @@ pub fn clamp_version(wanted: u32, advertised: u32) -> u32 {
   wanted.min(advertised)
 }
 
+struct CrawlAdapter<'a, T> {
+  inner: &'a mut T,
+  registry: Id<WlRegistry>,
+}
+
+impl<T: GlobalHandler + EventHandler> EventHandler for CrawlAdapter<'_, T> {
+  fn handle_event(
+    &mut self,
+    cx: &mut Ctx<'_>,
+    msg: crate::wire::Message<'_>,
+  ) -> Result<(), WireError> {
+    if msg.header.object_id == self.registry.raw()
+      && let Some(Event::Global {
+        name,
+        interface,
+        version,
+      }) = Event::parse(&msg, cx)?
+    {
+      return self.inner.on_global(cx, name, interface, version);
+    }
+    self.inner.handle_event(cx, msg)
+  }
+}
+
 /// Crawl the registry to receive globals advertised by the compositor.
-/// Globals are sent to `[GlobalHandler::on_global]`.
-/// Any interleaved events are sent to `[EventHandler::handle_event]`.
+///
+/// Callers must get the `Id<WlRegistry>` first, using `WlDisplay.get_registry`.
+///
+/// Globals are sent to `[GlobalHandler::on_global]`. Any interleaved events are sent to
+/// `[EventHandler::handle_event]`.
+///
+/// # Errors
+///
+/// Returns an error if sending the `wl_display::sync` request fails, filling the protocol's Fd
+/// queue fails, or the event handler returns an error.
 pub fn crawl<const N: usize, H: GlobalHandler + EventHandler>(
   conn: &mut Connection<N>,
+  registry: Id<WlRegistry>,
   handler: &mut H,
 ) -> Result<(), WireError> {
-  // create registry object with id 2
-  let mut w = Writer::<16>::new(DISPLAY_ID, wl_display::request::GET_REGISTRY);
-  w.u32(REGISTRY_ID);
-  conn.send(w.finish()?, &[])?;
-
-  // sync call to make sure registry globals are sent
-  let mut w = Writer::<16>::new(DISPLAY_ID, wl_display::request::SYNC);
-  w.u32(SYNC_CALLBACK_ID);
-  conn.send(w.finish()?, &[])?;
-
-  // iterate over all protocol messages received in this packet.
-  loop {
-    {
-      let (rx, mut cx) = conn.split();
-      while let Some(msg) = rx.next_message()? {
-        if handle_display_event(&mut cx, &msg)? {
-          continue;
-        }
-        let h = msg.header;
-        if h.object_id == REGISTRY_ID && h.opcode == wl_registry::event::GLOBAL {
-          let mut r = msg.args();
-          let name = r.u32()?;
-          let interface = r.str()?;
-          let version = r.u32()?;
-          r.finish()?;
-
-          handler.on_global(&mut cx, name, interface, version)?;
-        } else if h.object_id == SYNC_CALLBACK_ID && h.opcode == wl_callback::event::DONE {
-          return Ok(());
-        } else {
-          // any other event can show up here interleaved with registry/sync traffic. forward it to
-          // the `EventHandler` the caller already defines for dispatch.
-          handler.handle_event(&mut cx, msg)?;
-        }
-      }
-    }
-    conn.fill()?;
-  }
+  let mut adapter = CrawlAdapter {
+    inner: handler,
+    registry,
+  };
+  roundtrip(conn, &mut adapter)
 }
