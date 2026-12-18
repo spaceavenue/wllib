@@ -1,8 +1,8 @@
 # Protocol XML
 
 This directory contains the Wayland protocol XML definitions that `wllib`,
-through the generator and `protocol!` macro in `wlgen`, generates its bindings
-from.
+through the generator and `protocol!` macro in `wllib-gen`, generates its
+bindings from.
 
 ## Protocol Sources
 

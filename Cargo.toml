@@ -1,13 +1,14 @@
 [workspace]
 resolver = "2"
-members = [".", "wlgen"]
-exclude = ["protocols"]
+members = [".", "wllib-gen"]
 
 [workspace.package]
-version = "0.2.0"
-rust-version = "1.88"
+authors = ["spaceavenue <spaceavenue@proton.me>"]
+version = "0.2.1"
 edition = "2024"
+rust-version = "1.88"
 license = "MIT OR Apache-2.0"
+repository = "https://github.com/spaceavenue/wllib"
 
 [workspace.lints.clippy]
 pedantic = { level = "warn", priority = -1 }
@@ -23,14 +24,26 @@ string_slice = "deny"
 [package]
 name = "wllib"
 description = "A no_std, no alloc client-side Wayland library"
-authors = ["spaceavenue <spaceavenue@proton.me>"]
-repository = "https://github.com/spaceavenue/wllib"
+authors.workspace = true
 version.workspace = true
 edition.workspace = true
-license.workspace = true
 rust-version.workspace = true
-publish = false
+license.workspace = true
+repository.workspace = true
 keywords = ["wayland", "client"]
+categories = ["no-std::no-alloc", "os::linux-apis", "api-bindings", "gui"]
+include = [
+  "src/**", "README.md", "LICENSE-*",
+  "protocols/README.md", "protocols/wayland.xml",
+  "protocols/wayland-protocols/COPYING",
+  "protocols/wayland-protocols/stable/**/*.xml",
+  "protocols/wayland-protocols/staging/**/*.xml",
+  "protocols/wayland-protocols/unstable/**/*.xml",
+  "protocols/wlr-protocols/unstable/*.xml",
+]
+
+[package.metadata.docs.rs]
+all-features = true
 
 [features]
 stable = []
@@ -39,7 +52,7 @@ unstable = ["stable"]
 wlr = ["stable"]
 
 [dependencies]
-wlgen = { path = "wlgen" }
+wlgen = { path = "wllib-gen", package = "wllib-gen", version = "=0.2.1" }
 rustix = { version = "1.1.5", default-features = false, features = ["net", "event"] }
 bitflags = { version = "2.13.2", default-features = false }
 

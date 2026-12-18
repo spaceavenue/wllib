@@ -1,11 +1,14 @@
 [package]
-name = "wlgen"
+name = "wllib-gen"
 description = "Compile-time generation of Rust bindings for Wayland protocol definitions"
+author.workspace = true
 version.workspace = true
 edition.workspace = true
-license.workspace = true
 rust-version.workspace = true
-publish = false
+license.workspace = true
+repository.workspace = true
+categories = ["api-bindings"]
+keywords = ["wayland", "client", "proc-macro"]
 
 [lib]
 proc-macro = true

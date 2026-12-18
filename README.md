@@ -136,8 +136,8 @@ generated code names its fd types.
 ## Contributing
 
 The XML comes from git submodules, so clone with `--recurse-submodules` (or run
-`git submodule update --init`). The generator lives in `wlgen/`. See `protocols/README.md` for how
-to update the protocol files.
+`git submodule update --init`). The generator lives in `wllib-gen/`. See `protocols/README.md` for
+how to update the protocol files.
 
 ## License
 

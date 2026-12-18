@@ -125,8 +125,17 @@ dependencies = [
 ]
 
 [[package]]
-name = "wlgen"
-version = "0.2.0"
+name = "wllib"
+version = "0.2.1"
+dependencies = [
+ "bitflags",
+ "rustix",
+ "wllib-gen",
+]
+
+[[package]]
+name = "wllib-gen"
+version = "0.2.1"
 dependencies = [
  "anyhow",
  "prettyplease",
@@ -134,13 +143,4 @@ dependencies = [
  "quote",
  "roxmltree",
  "syn",
-]
-
-[[package]]
-name = "wllib"
-version = "0.2.0"
-dependencies = [
- "bitflags",
- "rustix",
- "wlgen",
 ]
