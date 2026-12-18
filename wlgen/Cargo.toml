@@ -1,0 +1,24 @@
+[package]
+name = "wlgen"
+description = "Compile-time generation of Rust bindings for Wayland protocol definitions"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish = false
+
+[lib]
+proc-macro = true
+
+[dependencies]
+anyhow = "1.0.105"
+proc-macro2 = "1.0.107"
+quote = "1.0.47"
+roxmltree = "0.21.2"
+
+[dev-dependencies]
+prettyplease = "0.3.0"
+syn = { version = "3.0.10", features = ["full"] }
+
+[lints]
+workspace = true
