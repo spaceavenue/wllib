@@ -15,11 +15,84 @@ use rustix::net::{
 use crate::error::{SysError, SysResultExt, WireError};
 use crate::object::{DISPLAY_ID, Id};
 use crate::protocols::wl_display::WlDisplay;
-use crate::wire::{self, Message};
+use crate::wire::{self, HEADER_LEN, Message};
 
 const DEFAULT_RX_CAP: usize = 4096;
 const MAX_FDS: usize = 28;
 const MAX_ID: u32 = 0xfeff_ffff;
+
+pub(crate) mod private {
+  pub trait Sealed {
+    fn empty() -> Self;
+    fn as_slice(&self) -> &[u8];
+    fn as_mut_slice(&mut self) -> &mut [u8];
+    /// Returns a mutable slice starting at `end`, growing if possible.
+    fn spare_mut(&mut self, end: usize, max: usize) -> Option<&mut [u8]>;
+  }
+}
+
+/// Storage for a connection's receive buffer. This is a `[u8; N]`, or with the `alloc` feature a
+/// `Vec<u8>`.
+///
+/// Don't implement this yourself. It's only here so [`Connection`] and the functions that take one
+/// can be generic over the buffer.
+pub trait Buffer: private::Sealed {}
+
+impl<const N: usize> private::Sealed for [u8; N] {
+  fn empty() -> Self {
+    const { assert!(N >= HEADER_LEN) };
+    [0; N]
+  }
+
+  fn as_slice(&self) -> &[u8] {
+    self
+  }
+
+  fn as_mut_slice(&mut self) -> &mut [u8] {
+    self
+  }
+
+  fn spare_mut(&mut self, end: usize, _: usize) -> Option<&mut [u8]> {
+    self.get_mut(end..).filter(|s| !s.is_empty())
+  }
+}
+
+impl<const N: usize> Buffer for [u8; N] {}
+
+#[cfg(feature = "alloc")]
+impl private::Sealed for alloc::vec::Vec<u8> {
+  fn empty() -> Self {
+    Self::new()
+  }
+
+  fn as_slice(&self) -> &[u8] {
+    self
+  }
+
+  fn as_mut_slice(&mut self) -> &mut [u8] {
+    self
+  }
+
+  fn spare_mut(&mut self, end: usize, max: usize) -> Option<&mut [u8]> {
+    const DEFAULT_GROW: usize = 4096;
+    if end >= max {
+      return None;
+    }
+    if end >= self.len() {
+      let new_len = self
+        .len()
+        .saturating_mul(2)
+        .max(DEFAULT_GROW)
+        .max(end.saturating_add(1))
+        .min(max.min(u16::MAX as usize)); // no more than `max`, or than a message can be
+      self.resize(new_len, 0);
+    }
+    self.get_mut(end..)
+  }
+}
+
+#[cfg(feature = "alloc")]
+impl Buffer for alloc::vec::Vec<u8> {}
 
 /// A queue for `[OwnedFd]`s sent or received from the compositor.
 pub(crate) struct FdQueue<const N: usize> {
@@ -201,19 +274,18 @@ impl AsFd for Io {
   }
 }
 
-/// The receiving end of [`Connection`].
-pub struct Rx<const N: usize> {
-  buf: [u8; N],
+/// The receiving end of [`Connection`]. It buffers incoming messages until they form a complete
+/// message.
+pub struct Rx<B = [u8; DEFAULT_RX_CAP]> {
+  buf: B,
   start: usize,
   end: usize,
 }
 
-impl<const N: usize> Rx<N> {
+impl<B: Buffer> Rx<B> {
   fn new() -> Self {
-    const { assert!(N >= wire::HEADER_LEN) };
-
     Self {
-      buf: [0; N],
+      buf: B::empty(),
       start: 0,
       end: 0,
     }
@@ -233,7 +305,7 @@ impl<const N: usize> Rx<N> {
   ///
   /// Returns an error if the buffer/header is malformed.
   pub fn next_message(&mut self) -> Result<Option<Message<'_>>, WireError> {
-    let avail = self.buf.get(self.start..self.end).unwrap_or(&[]);
+    let avail = self.buf.as_slice().get(self.start..self.end).unwrap_or(&[]);
     match wire::next_message(avail)? {
       Some((msg, rest)) => {
         self.start = self.end.saturating_sub(rest.len());
@@ -243,14 +315,14 @@ impl<const N: usize> Rx<N> {
     }
   }
 
-  fn fill(&mut self, io: &Io, fds: &mut FdQueue<MAX_FDS>) -> Result<(), WireError> {
+  fn fill(&mut self, io: &Io, fds: &mut FdQueue<MAX_FDS>, max: usize) -> Result<(), WireError> {
     if self.start > 0 {
-      self.buf.copy_within(self.start..self.end, 0);
+      self.buf.as_mut_slice().copy_within(self.start..self.end, 0);
       self.end -= self.start;
       self.start = 0;
     }
 
-    let Some(space) = self.buf.get_mut(self.end..).filter(|s| !s.is_empty()) else {
+    let Some(space) = self.buf.spare_mut(self.end, max) else {
       return Err(WireError::MessageTooLarge);
     };
 
@@ -367,15 +439,22 @@ impl Ctx<'_> {
   }
 }
 
-/// The representation of a Wayland connection.
-pub struct Connection<const N: usize = DEFAULT_RX_CAP> {
+/// A Wayland connection.
+///
+/// Incoming messages are buffered in a static `[u8; N]` which is 4096 bytes by default. Specify `N`
+/// to pick a different size. A message that does not fit returns a [`WireError::MessageTooLarge`].
+///
+/// With the `alloc` feature, `R` can be a `Vec<u8>` instead. It starts small and grows as messages
+/// need it, until `N` bytes or [`u16::MAX`] (Wayland message cap). A message over that also returns
+/// [`WireError::MessageTooLarge`]. `HeapConnection` does the same with `N` set to the max.
+pub struct Connection<const N: usize = DEFAULT_RX_CAP, R = [u8; N]> {
   io: Io,
   ids: IdAlloc,
   fds: FdQueue<MAX_FDS>,
-  rx: Rx<N>,
+  rx: Rx<R>,
 }
 
-impl<const N: usize> Connection<N> {
+impl<const N: usize, R: Buffer> Connection<N, R> {
   /// Connect to the Wayland server using the given `io`.
   ///
   /// To actually connect, you first need to intialize an [`Io`] struct with the path to the socket
@@ -433,11 +512,11 @@ impl<const N: usize> Connection<N> {
   /// Returns an error if receiving data fails, if the data received is too large or if the Fd queue
   /// is full.
   pub fn fill(&mut self) -> Result<(), WireError> {
-    self.rx.fill(&self.io, &mut self.fds)
+    self.rx.fill(&self.io, &mut self.fds, N)
   }
 
   /// Split the connection into the receiving buffer [`Rx`] and the borrowed connection [`Ctx`].
-  pub fn split(&mut self) -> (&mut Rx<N>, Ctx<'_>) {
+  pub fn split(&mut self) -> (&mut Rx<R>, Ctx<'_>) {
     (
       &mut self.rx,
       Ctx {
@@ -455,8 +534,13 @@ impl<const N: usize> Connection<N> {
   }
 }
 
-impl<const N: usize> AsFd for Connection<N> {
+impl<const N: usize, R: Buffer> AsFd for Connection<N, R> {
   fn as_fd(&self) -> BorrowedFd<'_> {
     self.io.as_fd()
   }
 }
+
+#[cfg(feature = "alloc")]
+/// A [`Connection`] with a dynamically sized receive buffer. By default, it grows to [`u16::MAX`]
+/// bytes (Wayland message cap). To cap it lower, use `Connection<N, Vec<u8>>`.
+pub type HeapConnection = Connection<{ u16::MAX as usize }, alloc::vec::Vec<u8>>;

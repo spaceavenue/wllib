@@ -16,7 +16,7 @@ use crate::error::{ProtocolError, WireError};
 use crate::object::DISPLAY_ID;
 use crate::protocols::wl_callback::Event as CallbackEvent;
 use crate::protocols::wl_display::{Event, Requests};
-use crate::transport::{Connection, Ctx};
+use crate::transport::{Buffer, Connection, Ctx};
 use crate::wire::Message;
 
 /// Implement to receive protocol events once the registry crawl is done.
@@ -54,8 +54,8 @@ pub(crate) fn handle_display_event(cx: &mut Ctx<'_>, msg: &Message<'_>) -> Resul
 ///
 /// This function can error if the event dispatch fails, if the message received is malformed or too
 /// large, or if the Fd queue is full.
-pub fn dispatch_pending<const N: usize, H: EventHandler>(
-  conn: &mut Connection<N>,
+pub fn dispatch_pending<const N: usize, R: Buffer, H: EventHandler>(
+  conn: &mut Connection<N, R>,
   handler: &mut H,
 ) -> Result<usize, WireError> {
   let (rx, mut cx) = conn.split();
@@ -78,8 +78,8 @@ pub fn dispatch_pending<const N: usize, H: EventHandler>(
 ///
 /// This function can error if the event dispatch fails, if the message received is malformed or too
 /// large, or if the Fd queue is full.
-pub fn dispatch_once<const N: usize, H: EventHandler>(
-  conn: &mut Connection<N>,
+pub fn dispatch_once<const N: usize, R: Buffer, H: EventHandler>(
+  conn: &mut Connection<N, R>,
   handler: &mut H,
 ) -> Result<(), WireError> {
   loop {
@@ -103,8 +103,8 @@ pub fn dispatch_once<const N: usize, H: EventHandler>(
 ///
 /// Returns an error if sending the `wl_display::sync` request fails, filling the protocol's Fd
 /// queue fails, or the event handler returns an error.
-pub fn roundtrip<const N: usize, H: EventHandler>(
-  conn: &mut Connection<N>,
+pub fn roundtrip<const N: usize, R: Buffer, H: EventHandler>(
+  conn: &mut Connection<N, R>,
   handler: &mut H,
 ) -> Result<(), WireError> {
   let (_, mut cx) = conn.split();

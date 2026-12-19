@@ -46,6 +46,8 @@ include = [
 all-features = true
 
 [features]
+alloc = []
+fmt = []
 stable = []
 staging = ["stable"]
 unstable = ["stable"]

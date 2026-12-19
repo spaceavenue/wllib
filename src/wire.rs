@@ -68,6 +68,16 @@ impl MessageError {
   }
 }
 
+#[cfg(feature = "fmt")]
+impl core::error::Error for MessageError {}
+
+#[cfg(feature = "fmt")]
+impl core::fmt::Display for MessageError {
+  fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+    write!(f, "{}", Self::help(*self))
+  }
+}
+
 fn pad4(n: usize) -> Result<usize, MessageError> {
   n.checked_add(3)
     .map(|v| v & !3)

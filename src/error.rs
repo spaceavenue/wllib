@@ -30,6 +30,17 @@ impl SysError {
   }
 }
 
+#[cfg(feature = "fmt")]
+impl core::error::Error for SysError {}
+
+#[cfg(feature = "fmt")]
+impl core::fmt::Display for SysError {
+  fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+    let SysError { call, errno } = self;
+    write!(f, "a syscall used by transport failed: {call} ({errno})")
+  }
+}
+
 /// An extension trait to create a [`WireError::Sys`] from a [`rustix::io::Errno`].
 pub trait SysResultExt<T>: private::Sealed {
   /// Creates a [`WireError::Sys`] from a [`rustix::io::Errno`] with the `call` attached.
@@ -105,6 +116,22 @@ impl ProtocolError {
   }
 }
 
+#[cfg(feature = "fmt")]
+impl core::error::Error for ProtocolError {}
+
+#[cfg(feature = "fmt")]
+impl core::fmt::Display for ProtocolError {
+  fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+    write!(
+      f,
+      "fatal protocol error from compositor: object: {}, code: {}, message: {}",
+      self.object_id,
+      self.code,
+      self.message()
+    )
+  }
+}
+
 /// Errors that can occur in the transport/protocol layer.
 #[derive(Clone, Copy, Debug)]
 pub enum WireError {
@@ -136,7 +163,6 @@ impl WireError {
   #[must_use]
   pub fn help(self) -> &'static str {
     match self {
-      // cant format these cleanly without core::fmt...
       WireError::Sys(..) => "a syscall used by transport failed",
       WireError::Protocol(..) => "fatal protocol error from compositor",
       WireError::Parse(message_error) => MessageError::help(message_error),
@@ -149,6 +175,21 @@ impl WireError {
       WireError::FdOverflow => "compositor sent more file descriptors than the queue holds",
       WireError::IdsExhausted => "no valid client object Id available",
       WireError::ConnectionClosed => "connection closed by the compositor",
+    }
+  }
+}
+
+#[cfg(feature = "fmt")]
+impl core::error::Error for WireError {}
+
+#[cfg(feature = "fmt")]
+impl core::fmt::Display for WireError {
+  fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+    match self {
+      WireError::Sys(sys_error) => write!(f, "{sys_error}"),
+      WireError::Protocol(protocol_error) => write!(f, "{protocol_error}"),
+      WireError::Parse(message_error) => write!(f, "{message_error}"),
+      _ => write!(f, "{}", Self::help(*self)),
     }
   }
 }

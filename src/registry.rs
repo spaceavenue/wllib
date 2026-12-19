@@ -19,7 +19,7 @@ use crate::error::WireError;
 use crate::object::{Id, Interface};
 use crate::protocols::wl_registry;
 use crate::protocols::wl_registry::{Event, WlRegistry};
-use crate::transport::{Connection, Ctx};
+use crate::transport::{Buffer, Connection, Ctx};
 use crate::wire::Writer;
 
 /// Implement to receive each advertised global during [`crawl`].
@@ -122,8 +122,8 @@ impl<T: GlobalHandler + EventHandler> EventHandler for CrawlAdapter<'_, T> {
 ///
 /// Returns an error if sending the `wl_display::sync` request fails, filling the protocol's Fd
 /// queue fails, or the event handler returns an error.
-pub fn crawl<const N: usize, H: GlobalHandler + EventHandler>(
-  conn: &mut Connection<N>,
+pub fn crawl<const N: usize, R: Buffer, H: GlobalHandler + EventHandler>(
+  conn: &mut Connection<N, R>,
   registry: Id<WlRegistry>,
   handler: &mut H,
 ) -> Result<(), WireError> {

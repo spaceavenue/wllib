@@ -6,27 +6,32 @@ This library was written specifically for my other projects: a bunch of static n
 Initially, it used `libc`, but that was cut out in favour of `rustix` and raw syscalls.
 
 Messages are built and parsed in fixed-size buffers. Protocol bindings are generated from the XML
-at compile time.
+at compile time. The `alloc` feature optionally enables heap allocations.
 
 ## Usage
 
-wllib isn't on crates.io (yet). You must add it via git.
-
 ```toml
 [dependencies]
-wllib = { git = "https://github.com/spaceavenue/wllib.git", tag = "v0.2.0" }
+wllib = "0.2"
 ```
 
 The core protocol (`wayland.xml`) is always active. Everything else is feature-gated:
 
 | Feature    | What it unlocks              |
-| -----------| -----------------------------|
+|------------| -----------------------------|
 | `stable`   | `wayland-protocols` stable   |
 | `staging`  | `wayland-protocols` staging  |
 | `unstable` | `wayland-protocols` unstable |
 | `wlr`      | the wlroots extensions       |
 
 The last three turn on `stable` too, since they rely on its interfaces.
+
+Two more features (added in 0.3) are off by default:
+
+| Feature | What it does                                                                |
+|---------| ----------------------------------------------------------------------------|
+| `alloc` | `HeapConnection`, a connection with a heap allocated receive buffer         |
+| `fmt`   | `Display` and `core::error::Error` for `WireError` and the errors inside it |
 
 All interfaces live side by side in `wllib::protocols`, no matter which protocol they came from.
 So it's `wllib::protocols::xdg_wm_base` and `wllib::protocols::zwlr_layer_shell_v1`.
@@ -130,8 +135,10 @@ generated code names its fd types.
 - Strings and arrays in requests have a fixed budget of 260 bytes each, including the length
   prefix (so in practice 255 for strings and 256 for arrays). Longer ones fail with
   `MessageError::Overflow`. Write those with `wire::Writer` yourself.
-- Incoming messages have to fit in the receive buffer. This is 4096 bytes by default, unless you
-  pick some other size `N` for `Connection<N>`.
+- Incoming messages have to fit in the receive buffer or they result in a
+  `WireError::MessageTooLarge`. It's 4096 bytes by default, and you can pick another size `N` with
+  `Connection<N>`. With `alloc`, `HeapConnection` grows instead, up to 65535 bytes, which is the
+  largest a Wayland message can be. To cap it lower, use `Connection<N, Vec<u8>>`.
 
 ## Contributing
 

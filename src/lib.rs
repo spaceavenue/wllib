@@ -4,7 +4,7 @@
 //! A `no_std`, no alloc client-side Wayland library.
 //!
 //! Messages are built and parsed in fixed-size buffers. Protocol bindings are generated from the
-//! XML at compile time.
+//! XML at compile time. Nothing here allocates unless you turn on the `alloc` feature.
 //!
 //! A client usually goes like this:
 //!
@@ -28,6 +28,15 @@
 //! last three enable `stable` since they often depend on its interfaces. For your own XML, there's
 //! [`protocol!`].
 //!
+//! # Other features
+//!
+//! - `alloc` adds `transport::HeapConnection`, a connection whose receive buffer grows as needed
+//!   instead of being a fixed array. It needs a global allocator in your binary.
+//! - `fmt` implements [`Display`](core::fmt::Display) and [`Error`](core::error::Error) for the
+//!   error types, so they work with `write!` and `?` in your own error handling.
+//!
+//! Neither is on by default.
+//!
 //! # Errors
 //!
 //! Most things that fail return a [`WireError`](error::WireError). The message reader and writer
@@ -35,6 +44,9 @@
 
 // generated protocol code calls this crate `::wllib` when it's expanded here too.
 extern crate self as wllib;
+
+#[cfg(feature = "alloc")]
+extern crate alloc;
 
 pub mod dispatch;
 pub mod error;
