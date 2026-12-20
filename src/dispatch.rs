@@ -27,11 +27,18 @@ pub trait EventHandler {
   ///
   /// `cx` allows sending requests, allocating ids and taking received FDs while `msg` is borrowed.
   #[allow(clippy::missing_errors_doc)]
-  fn handle_event(&mut self, cx: &mut Ctx<'_>, msg: Message<'_>) -> Result<(), WireError>;
+  fn handle_event<T: Buffer>(
+    &mut self,
+    cx: &mut Ctx<'_, T>,
+    msg: Message<'_>,
+  ) -> Result<(), WireError>;
 }
 
 /// Handle events addressed to `wl_display` itself.
-pub(crate) fn handle_display_event(cx: &mut Ctx<'_>, msg: &Message<'_>) -> Result<bool, WireError> {
+pub(crate) fn handle_display_event<T: Buffer>(
+  cx: &mut Ctx<'_, T>,
+  msg: &Message<'_>,
+) -> Result<bool, WireError> {
   if msg.header.object_id != DISPLAY_ID.raw() {
     return Ok(false);
   }
@@ -50,12 +57,15 @@ pub(crate) fn handle_display_event(cx: &mut Ctx<'_>, msg: &Message<'_>) -> Resul
 
 /// Dispatch all buffered message without blocking. Returns number of messages dispatched.
 ///
+/// This doesn't read the socket, and it doesn't send queued requests either. Call
+/// [`Connection::flush`] before you wait on the socket yourself.
+///
 /// # Errors
 ///
 /// This function can error if the event dispatch fails, if the message received is malformed or too
 /// large, or if the Fd queue is full.
-pub fn dispatch_pending<const N: usize, R: Buffer, H: EventHandler>(
-  conn: &mut Connection<N, R>,
+pub fn dispatch_pending<T: Buffer, R: Buffer, H: EventHandler>(
+  conn: &mut Connection<T, R>,
   handler: &mut H,
 ) -> Result<usize, WireError> {
   let (rx, mut cx) = conn.split();
@@ -72,14 +82,14 @@ pub fn dispatch_pending<const N: usize, R: Buffer, H: EventHandler>(
 }
 
 /// Block until at least one message has been dispatched. Messages already buffered are dispatched
-/// first.
+/// first. Queued requests are sent before it waits.
 ///
 /// # Errors
 ///
 /// This function can error if the event dispatch fails, if the message received is malformed or too
 /// large, or if the Fd queue is full.
-pub fn dispatch_once<const N: usize, R: Buffer, H: EventHandler>(
-  conn: &mut Connection<N, R>,
+pub fn dispatch_once<T: Buffer, R: Buffer, H: EventHandler>(
+  conn: &mut Connection<T, R>,
   handler: &mut H,
 ) -> Result<(), WireError> {
   loop {
@@ -103,8 +113,8 @@ pub fn dispatch_once<const N: usize, R: Buffer, H: EventHandler>(
 ///
 /// Returns an error if sending the `wl_display::sync` request fails, filling the protocol's Fd
 /// queue fails, or the event handler returns an error.
-pub fn roundtrip<const N: usize, R: Buffer, H: EventHandler>(
-  conn: &mut Connection<N, R>,
+pub fn roundtrip<T: Buffer, R: Buffer, H: EventHandler>(
+  conn: &mut Connection<T, R>,
   handler: &mut H,
 ) -> Result<(), WireError> {
   let (_, mut cx) = conn.split();

@@ -30,7 +30,7 @@ Two more features (added in 0.3) are off by default:
 
 | Feature | What it does                                                                |
 |---------| ----------------------------------------------------------------------------|
-| `alloc` | `HeapConnection`, a connection with a heap allocated receive buffer         |
+| `alloc` | `HeapConnection` with heap allocated send and receive buffers               |
 | `fmt`   | `Display` and `core::error::Error` for `WireError` and the errors inside it |
 
 All interfaces live side by side in `wllib::protocols`, no matter which protocol they came from.
@@ -52,7 +52,7 @@ use wllib::protocols::wl_compositor::WlCompositor;
 use wllib::protocols::wl_display::Requests as _;
 use wllib::protocols::wl_registry::WlRegistry;
 use wllib::registry::{GlobalHandler, bind_typed, crawl};
-use wllib::transport::{Connection, Ctx, Io};
+use wllib::transport::{Buffer, Connection, Ctx, Io};
 use wllib::wire::Message;
 
 #[derive(Default)]
@@ -62,9 +62,9 @@ struct State {
 }
 
 impl GlobalHandler for State {
-  fn on_global(
+  fn on_global<T: Buffer>(
     &mut self,
-    cx: &mut Ctx<'_>,
+    cx: &mut Ctx<'_, T>,
     name: u32,
     interface: &str,
     version: u32,
@@ -79,7 +79,11 @@ impl GlobalHandler for State {
 }
 
 impl EventHandler for State {
-  fn handle_event(&mut self, _cx: &mut Ctx<'_>, _msg: Message<'_>) -> Result<(), WireError> {
+  fn handle_event<T: Buffer>(
+    &mut self,
+    _cx: &mut Ctx<'_, T>,
+    _msg: Message<'_>,
+  ) -> Result<(), WireError> {
     // match on `msg.header.object_id`, then parse with that interface's `Event::parse`.
     Ok(())
   }
@@ -110,6 +114,11 @@ Import the ones you call, for e.g.: `use wllib::protocols::wl_surface::Requests 
 Events aren't routed for you. Check which object the message is for and use that interface's
 `Event`. Opcodes are per interface, so parsing with the wrong one gives you an error or garbage.
 
+Requests don't go out the moment you make them. They're queued in the connection's send buffer and
+written together when you call `flush`, or when `dispatch_once`, `roundtrip` or `Connection::fill`
+is about to wait for the compositor. If you wait on the socket some other way, for e.g. in your own
+`poll` loop, call `conn.flush()` first or your requests will just sit there.
+
 If you want to know that the compositor has processed everything you've sent, use
 `dispatch::roundtrip`.
 
@@ -132,13 +141,17 @@ generated code names its fd types.
 ## Additional Notes
 
 - Linux only. Pretty self-explanatory.
-- Strings and arrays in requests have a fixed budget of 260 bytes each, including the length
-  prefix (so in practice 255 for strings and 256 for arrays). Longer ones fail with
-  `MessageError::Overflow`. Write those with `wire::Writer` yourself.
-- Incoming messages have to fit in the receive buffer or they result in a
-  `WireError::MessageTooLarge`. It's 4096 bytes by default, and you can pick another size `N` with
-  `Connection<N>`. With `alloc`, `HeapConnection` grows instead, up to 65535 bytes, which is the
-  largest a Wayland message can be. To cap it lower, use `Connection<N, Vec<u8>>`.
+- A connection has two buffers: `Connection<T, R = T>` queues requests in a `T` and receives into
+  an `R`. Both are `[u8; 4096]` by default. `StaticConnection<N, M>` is one way to describe other
+  sizes.
+- A string or array in a request can be as long as the send buffer. A message that doesn't fit the
+  send buffer when you make the request, or the receive buffer when it arrives, returns
+  `WireError::MessageTooLarge`. With `alloc`, `HeapConnection` grows its buffers instead, up to
+  65535 bytes, which is the largest a Wayland message can be.
+- File descriptors you pass to a request are duplicated. You can close your copy afterwards. Up to
+  28 can be waiting at once. If one more would not fit, the queue is flushed first.
+- For handwritten requests, use `Ctx::send_with` and `wire::Writer` to build it in the send buffer,
+  or `Ctx::send` if you already have the bytes.
 
 ## Contributing
 

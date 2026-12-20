@@ -78,7 +78,7 @@ pub fn interface(iface: &Interface) -> TokenStream {
 
       impl #event_enum_lifetime Event #event_enum_lifetime {
         #parse_fn_docs
-        pub fn parse(msg: &::wllib::wire::Message #event_msg_lifetime, #ctx_used: &mut Ctx<'_>) -> Result<Option<#ret>, WireError> {
+        pub fn parse<T: ::wllib::transport::Buffer>(msg: &::wllib::wire::Message #event_msg_lifetime, #ctx_used: &mut Ctx<'_, T>) -> Result<Option<#ret>, WireError> {
           let mut r = msg.args();
           match msg.header.opcode {
             #(#event_implementation),*
@@ -216,12 +216,12 @@ fn request(req: &Message) -> Option<(TokenStream, TokenStream)> {
   let mut writes = Vec::new();
   let mut returns = None;
   let mut id_name = None;
-  let mut writer_size = 8usize;
+  let mut sizes = Vec::new();
 
   for arg in args {
     let arg_name = ident(&arg.name);
     let ty = resolve_arg_type(arg, false);
-    writer_size += resolve_size(arg.ty);
+    sizes.push(resolve_size(arg));
 
     match arg.ty {
       Type::Int | Type::Uint | Type::Fixed | Type::Object | Type::String | Type::Array => {
@@ -239,31 +239,31 @@ fn request(req: &Message) -> Option<(TokenStream, TokenStream)> {
       }
     }
   }
-  let lit_size = Literal::usize_unsuffixed(writer_size);
 
-  let (ret, alloc, tail) = match returns {
-    Some(path) => (
-      quote! { Id<#path> },
-      quote! { let #id_name = cx.alloc()?; },
-      quote! { cx.send(w.finish()?, &[#(#fds),*])?; Ok(Id::from_raw(#id_name)) },
-    ),
-    None => (
-      quote! {()},
-      quote! {},
-      quote! { cx.send(w.finish()?, &[#(#fds),*]) },
-    ),
+  let common = quote! {
+    cx.send_with(8 #(+ #sizes)*, &[#(#fds),*], |buf| {
+      let mut w = Writer::new(buf, self.raw(), request::#name_uppercase);
+      #(#writes)*
+      w.finish()
+    })
   };
 
-  let signature =
-    quote! { fn #name(self, cx: &mut Ctx<'_> #(, #params)*) -> Result<#ret, WireError> };
+  let (ret, body) = match returns {
+    Some(path) => (
+      quote! { Id<#path> },
+      quote! { let #id_name = cx.alloc()?; #common?; Ok(Id::from_raw(#id_name)) },
+    ),
+    None => (quote! {()}, quote! { #common }),
+  };
+
+  let signature = quote! {
+    fn #name<T: ::wllib::transport::Buffer>(self, cx: &mut Ctx<'_, T> #(, #params)*) -> Result<#ret, WireError>
+  };
 
   let declaration = quote! { #request_doc #signature; };
   let definition = quote! {
     #signature {
-      #alloc
-      let mut w = Writer::<#lit_size>::new(self.raw(), request::#name_uppercase);
-      #(#writes)*
-      #tail
+      #body
     }
   };
   Some((declaration, definition))
@@ -457,11 +457,16 @@ fn resolve_reads(arg: &Arg) -> TokenStream {
   quote! { #arg_name: #res }
 }
 
-fn resolve_size(ty: Type) -> usize {
-  match ty {
-    Type::Int | Type::Uint | Type::Fixed | Type::NewId | Type::Object => 4,
-    Type::String | Type::Array => 260,
-    Type::Fd => 0,
+fn resolve_size(arg: &Arg) -> TokenStream {
+  let name = ident(&arg.name);
+  match arg.ty {
+    Type::Int | Type::Uint | Type::Fixed | Type::NewId | Type::Object => quote! { 4 },
+    Type::String if arg.allow_null => {
+      quote! { 4 + #name.map_or(0, |s| ::wllib::wire::padding(s.len() + 1)) }
+    }
+    Type::String => quote! { 4 + ::wllib::wire::padding(#name.len() + 1) },
+    Type::Array => quote! { 4 + ::wllib::wire::padding(#name.len()) },
+    Type::Fd => quote! { 0 },
   }
 }
 

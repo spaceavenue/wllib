@@ -30,9 +30,9 @@ pub trait GlobalHandler {
   /// Example implementation: match on `interface` and call [`bind_typed`] to claim the ones you
   /// want.
   #[allow(clippy::missing_errors_doc)]
-  fn on_global(
+  fn on_global<T: Buffer>(
     &mut self,
-    cx: &mut Ctx<'_>,
+    cx: &mut Ctx<'_, T>,
     name: u32,
     interface: &str,
     version: u32,
@@ -47,8 +47,8 @@ pub trait GlobalHandler {
 /// # Errors
 ///
 /// Returns an error if allocating an Id or the `wl_registry::bind` request fails.
-pub fn bind_typed<I: Interface>(
-  cx: &mut Ctx<'_>,
+pub fn bind_typed<I: Interface, T: Buffer>(
+  cx: &mut Ctx<'_, T>,
   registry: Id<WlRegistry>,
   name: u32,
   advertised: u32,
@@ -68,17 +68,22 @@ pub fn bind_typed<I: Interface>(
 /// # Errors
 ///
 /// This function can error if the `wl_registry::bind` request fails.
-pub fn bind(
-  cx: &Ctx<'_>,
+pub fn bind<T: Buffer>(
+  cx: &mut Ctx<'_, T>,
   registry: Id<WlRegistry>,
   name: u32,
   interface: &str,
   version: u32,
   new_id: u32,
 ) -> Result<(), WireError> {
-  let mut w = Writer::<128>::new(registry.raw(), wl_registry::request::BIND);
-  w.u32(name).str(interface).u32(version).u32(new_id);
-  cx.send(w.finish()?, &[])
+  cx.send_with(128, &[], |w| {
+    Writer::new(w, registry.raw(), wl_registry::request::BIND)
+      .u32(name)
+      .str(interface)
+      .u32(version)
+      .u32(new_id)
+      .finish()
+  })
 }
 
 /// Clamp a desired bind version down to what the compositor advertised.
@@ -92,10 +97,10 @@ struct CrawlAdapter<'a, T> {
   registry: Id<WlRegistry>,
 }
 
-impl<T: GlobalHandler + EventHandler> EventHandler for CrawlAdapter<'_, T> {
-  fn handle_event(
+impl<H: GlobalHandler + EventHandler> EventHandler for CrawlAdapter<'_, H> {
+  fn handle_event<T: Buffer>(
     &mut self,
-    cx: &mut Ctx<'_>,
+    cx: &mut Ctx<'_, T>,
     msg: crate::wire::Message<'_>,
   ) -> Result<(), WireError> {
     if msg.header.object_id == self.registry.raw()
@@ -122,8 +127,8 @@ impl<T: GlobalHandler + EventHandler> EventHandler for CrawlAdapter<'_, T> {
 ///
 /// Returns an error if sending the `wl_display::sync` request fails, filling the protocol's Fd
 /// queue fails, or the event handler returns an error.
-pub fn crawl<const N: usize, R: Buffer, H: GlobalHandler + EventHandler>(
-  conn: &mut Connection<N, R>,
+pub fn crawl<T: Buffer, R: Buffer, H: GlobalHandler + EventHandler>(
+  conn: &mut Connection<T, R>,
   registry: Id<WlRegistry>,
   handler: &mut H,
 ) -> Result<(), WireError> {

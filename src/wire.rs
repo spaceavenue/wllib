@@ -11,12 +11,11 @@
 //!
 //! All integers are native-endian.
 //!
-//! Without an allocator, strings and arrays must be statically sized. The generated bindings for
-//! protocols operate on *total* sizes of 260 bytes for both strings and arrays. Subtracting the 4
-//! byte length prefix gives 256 bytes for arrays and 255 bytes for strings (1 byte NUL terminator).
-//!
-//! To get over this limitation, you may use these methods (as the bindings do) to handwrite the
-//! requests.
+//! A [`Writer`] fills a slice you hand it, normally the window that
+//! [`Ctx::send_with`](crate::transport::Ctx::send_with) gives you in the send buffer. That is how
+//! the generated bindings build their requests, and you can do the same to handwrite one. The window
+//! may hold bytes from earlier messages, so the writer writes every byte it counts, padding
+//! included.
 //!
 //! Some requirements as defined by Wayland:
 //!
@@ -82,6 +81,12 @@ fn pad4(n: usize) -> Result<usize, MessageError> {
   n.checked_add(3)
     .map(|v| v & !3)
     .ok_or(MessageError::Truncated)
+}
+
+/// 4-byte padding for a string or an array.
+#[must_use]
+pub fn padding(n: usize) -> usize {
+  n.saturating_add(3) & !3
 }
 
 /// Get the next complete `Message` from `buf`, along with the rest of the `buf`.
@@ -313,24 +318,23 @@ impl<'a> Reader<'a> {
   }
 }
 
-/// Fixed capacity `Message` encoder.
+/// `Message` encoder over a borrowed slice.
 ///
 /// Writes can be chained since errors are only returned by [`Writer::finish`].
-pub struct Writer<const N: usize> {
-  buf: [u8; N],
+pub struct Writer<'a> {
+  buf: &'a mut [u8],
   len: usize,
   object_id: u32,
   opcode: u16,
   err: Option<MessageError>,
 }
 
-impl<const N: usize> Writer<N> {
+impl<'a> Writer<'a> {
   /// Construct a new writer for the given `object_id` and `opcode`.
   #[must_use]
-  pub fn new(object_id: u32, opcode: u16) -> Self {
-    const { assert!(N >= HEADER_LEN && N <= u16::MAX as usize) };
+  pub fn new(buf: &'a mut [u8], object_id: u32, opcode: u16) -> Self {
     Self {
-      buf: [0; N],
+      buf,
       len: HEADER_LEN,
       object_id,
       opcode,
@@ -352,7 +356,7 @@ impl<const N: usize> Writer<N> {
       return None;
     };
 
-    if end > N {
+    if end > self.buf.len() {
       self.fail(MessageError::Overflow);
       return None;
     }
@@ -379,9 +383,10 @@ impl<const N: usize> Writer<N> {
     self.u32(len32);
 
     if let Some(dst) = self.reserve(padded)
-      && let Some((head, _)) = dst.split_at_mut_checked(data.len())
+      && let Some((head, tail)) = dst.split_at_mut_checked(data.len())
     {
       head.copy_from_slice(data);
+      tail.fill(0);
     }
 
     self
@@ -438,13 +443,12 @@ impl<const N: usize> Writer<N> {
     self.str(data)
   }
 
-  /// Finish writing the message. Returns the message as a slice, or the error caught thus far (if
-  /// any).
+  /// Finish writing the message. Returns the size of the message written.
   ///
   /// # Errors
   ///
   /// Returns any errors that have been caught while writing.
-  pub fn finish(&mut self) -> Result<&[u8], MessageError> {
+  pub fn finish(&mut self) -> Result<usize, MessageError> {
     if let Some(e) = self.err {
       return Err(e);
     }
@@ -459,7 +463,6 @@ impl<const N: usize> Writer<N> {
     if let Some(h) = self.buf.first_chunk_mut::<HEADER_LEN>() {
       *h = header.encode();
     }
-
-    self.buf.get(..self.len).ok_or(MessageError::Overflow)
+    Ok(self.len)
   }
 }

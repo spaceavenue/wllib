@@ -146,7 +146,8 @@ pub enum WireError {
   InvalidPath,
   /// The buffer was too small for framing messages.
   BufferTooSmall,
-  /// An incoming message was larger than the receive buffer.
+  /// A message was larger than its buffer: an incoming one than the receive buffer, or a request
+  /// than the send buffer.
   MessageTooLarge,
   /// More file descriptors were passed to `send` than one `sendmsg` can carry.
   TooManyFds,
@@ -168,7 +169,7 @@ impl WireError {
       WireError::Parse(message_error) => MessageError::help(message_error),
       WireError::InvalidPath => "socket path invalid or exceeds maximum Unix socket path length",
       WireError::BufferTooSmall => "receive buffer too small to frame messages",
-      WireError::MessageTooLarge => "incoming message exceeds the receive buffer capacity",
+      WireError::MessageTooLarge => "message exceeds the send or receive buffer capacity",
       WireError::TooManyFds => {
         "more file descriptors passed to `send` than one `sendmsg` can carry"
       }

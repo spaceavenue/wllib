@@ -5,7 +5,7 @@ use core::mem::MaybeUninit;
 use rustix::cmsg_space;
 use rustix::event::{PollFd, PollFlags, poll};
 use rustix::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd, RawFd};
-use rustix::io::{Errno, IoSlice, IoSliceMut};
+use rustix::io::{Errno, IoSlice, IoSliceMut, fcntl_dupfd_cloexec};
 use rustix::net::{
   AddressFamily, RecvAncillaryBuffer, RecvAncillaryMessage, RecvFlags, ReturnFlags,
   SendAncillaryBuffer, SendAncillaryMessage, SendFlags, SocketAddrUnix, SocketFlags, SocketType,
@@ -15,10 +15,12 @@ use rustix::net::{
 use crate::error::{SysError, SysResultExt, WireError};
 use crate::object::{DISPLAY_ID, Id};
 use crate::protocols::wl_display::WlDisplay;
-use crate::wire::{self, HEADER_LEN, Message};
+use crate::wire::{self, HEADER_LEN, Message, MessageError};
 
-const DEFAULT_RX_CAP: usize = 4096;
+const DEFAULT_MSG_CAP: usize = 4096;
 const MAX_FDS: usize = 28;
+/// Largest message the 16-bit length in the header can describe.
+const MAX_MESSAGE: usize = u16::MAX as usize;
 const MAX_ID: u32 = 0xfeff_ffff;
 
 pub(crate) mod private {
@@ -26,8 +28,10 @@ pub(crate) mod private {
     fn empty() -> Self;
     fn as_slice(&self) -> &[u8];
     fn as_mut_slice(&mut self) -> &mut [u8];
-    /// Returns a mutable slice starting at `end`, growing if possible.
-    fn spare_mut(&mut self, end: usize, max: usize) -> Option<&mut [u8]>;
+    fn max_len(&self) -> usize;
+    /// Returns a mutable slice starting at `end` with at least `min` bytes, growing up to `max` if
+    /// needed.
+    fn spare_mut(&mut self, end: usize, min: usize) -> Option<&mut [u8]>;
   }
 }
 
@@ -52,8 +56,12 @@ impl<const N: usize> private::Sealed for [u8; N] {
     self
   }
 
-  fn spare_mut(&mut self, end: usize, _: usize) -> Option<&mut [u8]> {
-    self.get_mut(end..).filter(|s| !s.is_empty())
+  fn spare_mut(&mut self, end: usize, min: usize) -> Option<&mut [u8]> {
+    self.get_mut(end..).filter(|s| s.len() >= min)
+  }
+
+  fn max_len(&self) -> usize {
+    N
   }
 }
 
@@ -73,21 +81,26 @@ impl private::Sealed for alloc::vec::Vec<u8> {
     self
   }
 
-  fn spare_mut(&mut self, end: usize, max: usize) -> Option<&mut [u8]> {
+  fn spare_mut(&mut self, end: usize, min: usize) -> Option<&mut [u8]> {
     const DEFAULT_GROW: usize = 4096;
-    if end >= max {
+    let need = end.checked_add(min)?;
+    if need > MAX_MESSAGE {
       return None;
     }
-    if end >= self.len() {
+    if self.len() < need {
       let new_len = self
         .len()
         .saturating_mul(2)
         .max(DEFAULT_GROW)
-        .max(end.saturating_add(1))
-        .min(max.min(u16::MAX as usize)); // no more than `max`, or than a message can be
+        .max(need)
+        .min(MAX_MESSAGE);
       self.resize(new_len, 0);
     }
-    self.get_mut(end..)
+    self.get_mut(end..).filter(|s| s.len() >= min)
+  }
+
+  fn max_len(&self) -> usize {
+    MAX_MESSAGE
   }
 }
 
@@ -112,7 +125,6 @@ impl<const N: usize> FdQueue<N> {
   }
 
   #[must_use]
-  #[allow(dead_code)]
   pub(crate) fn len(&self) -> usize {
     self.len
   }
@@ -146,6 +158,20 @@ impl<const N: usize> FdQueue<N> {
     self.head = (self.head + 1) % N;
     self.len -= 1;
     fd
+  }
+
+  pub(crate) fn iter(&self) -> impl Iterator<Item = &OwnedFd> {
+    (0..self.len).filter_map(|i| self.slots.get((self.head + i) % N)?.as_ref())
+  }
+
+  pub(crate) fn truncate(&mut self, len: usize) {
+    while self.len > len {
+      let tail = (self.head + self.len - 1) % N;
+      if let Some(slot) = self.slots.get_mut(tail) {
+        *slot = None;
+      }
+      self.len -= 1;
+    }
   }
 }
 
@@ -276,7 +302,7 @@ impl AsFd for Io {
 
 /// The receiving end of [`Connection`]. It buffers incoming messages until they form a complete
 /// message.
-pub struct Rx<B = [u8; DEFAULT_RX_CAP]> {
+pub struct Rx<B> {
   buf: B,
   start: usize,
   end: usize,
@@ -315,19 +341,100 @@ impl<B: Buffer> Rx<B> {
     }
   }
 
-  fn fill(&mut self, io: &Io, fds: &mut FdQueue<MAX_FDS>, max: usize) -> Result<(), WireError> {
+  fn fill(&mut self, io: &Io, fds: &mut FdQueue<MAX_FDS>) -> Result<(), WireError> {
     if self.start > 0 {
       self.buf.as_mut_slice().copy_within(self.start..self.end, 0);
       self.end -= self.start;
       self.start = 0;
     }
 
-    let Some(space) = self.buf.spare_mut(self.end, max) else {
+    let Some(space) = self.buf.spare_mut(self.end, 1) else {
       return Err(WireError::MessageTooLarge);
     };
 
     let n = io.recv(space, fds)?;
     self.end += n;
+    Ok(())
+  }
+}
+
+/// The sending end of [`Connection`]. It buffers outgoing messages and fds.
+struct Tx<B> {
+  buf: B,
+  len: usize,
+  fds: FdQueue<MAX_FDS>,
+}
+
+impl<B: Buffer> Tx<B> {
+  fn new() -> Self {
+    Self {
+      buf: B::empty(),
+      len: 0,
+      fds: FdQueue::new(),
+    }
+  }
+
+  fn queue_fds(&mut self, fds: &[BorrowedFd<'_>]) -> Result<(), WireError> {
+    for fd in fds {
+      let copy = fcntl_dupfd_cloexec(fd, 0).syserr("fcntl")?;
+      self.fds.push(copy).map_err(|_| WireError::TooManyFds)?;
+    }
+    Ok(())
+  }
+
+  /// Make room for `size` bytes and `nfds` fds. If the queue is too full, it will be flushed first.
+  fn reserve(&mut self, io: &Io, size: usize, nfds: usize) -> Result<&mut [u8], WireError> {
+    if size > self.buf.max_len().min(MAX_MESSAGE) {
+      return Err(WireError::MessageTooLarge);
+    }
+    if nfds > MAX_FDS {
+      return Err(WireError::TooManyFds);
+    }
+
+    let fits = self.fds.len() + nfds <= MAX_FDS && self.buf.spare_mut(self.len, size).is_some();
+    if !fits {
+      self.flush(io)?;
+    }
+
+    self
+      .buf
+      .spare_mut(self.len, size)
+      .and_then(|space| space.get_mut(..size))
+      .ok_or(WireError::MessageTooLarge)
+  }
+
+  /// Queue the first `len` bytes of the message window along with a copy of all `fds`.
+  fn commit(&mut self, len: usize, fds: &[BorrowedFd<'_>]) -> Result<(), WireError> {
+    let mark = self.fds.len();
+    if let Err(e) = self.queue_fds(fds) {
+      self.fds.truncate(mark); // don't leave fds behind that no message goes with
+      return Err(e);
+    }
+    self.len = self.len.saturating_add(len);
+    Ok(())
+  }
+
+  /// Send all queued messages and fds.
+  fn flush(&mut self, io: &Io) -> Result<(), WireError> {
+    if self.len == 0 {
+      return Ok(());
+    }
+
+    // all queued fds ride with the first byte. they only ever arrive early, never late, and a
+    // receiver keeps them in order until a message asks for one
+    let mut borrowed = [io.as_fd(); MAX_FDS];
+    let mut count = 0;
+    for (slot, fd) in borrowed.iter_mut().zip(self.fds.iter()) {
+      *slot = fd.as_fd();
+      count += 1;
+    }
+
+    let bytes = self.buf.as_slice().get(..self.len).unwrap_or(&[]);
+    io.send(bytes, borrowed.get(..count).unwrap_or(&[]))?;
+
+    // a failed send is fatal for the connection, so the queue is only reset on success
+    self.len = 0;
+    self.fds.truncate(0);
     Ok(())
   }
 }
@@ -393,24 +500,82 @@ impl Default for IdAlloc {
 }
 
 /// A borrowed version of [`Connection`].
-pub struct Ctx<'a> {
+pub struct Ctx<'a, B> {
   io: &'a Io,
   ids: &'a mut IdAlloc,
   fds: &'a mut FdQueue<MAX_FDS>,
+  tx: &'a mut Tx<B>,
 }
 
-impl Ctx<'_> {
-  /// Send a message to the Wayland server.
+impl<B: Buffer> Ctx<'_, B> {
+  /// Queue a finished message for the Wayland server.
   ///
-  /// Leave `fds` empty if your message need not send one.
+  /// Leave `fds` empty if your message doesn't need to send one. You may close your fds after
+  /// sending them since this function copies them.
   ///
-  /// See [`wire::Writer`] for constructing a [`Message`] and getting its bytes.
+  /// The intended use of this method is for sending hand-written messages. See [`wire::Writer`] for
+  /// constructing a [`Message`].
+  ///
+  /// This only queues the message. It's sent by [`flush`](Self::flush), or by [`Connection::fill`]
+  /// just before it waits for the compositor, which [`dispatch_once`](crate::dispatch::dispatch_once)
+  /// and [`roundtrip`](crate::dispatch::roundtrip) both do.
   ///
   /// # Errors
   ///
-  /// Returns an error if sending a message fails, or if the Fd queue is full.
-  pub fn send(&self, bytes: &[u8], fds: &[BorrowedFd<'_>]) -> Result<(), WireError> {
-    self.io.send(bytes, fds)
+  /// Returns an error if the message is larger than the send buffer, if there are more than 28
+  /// fds, or if flushing a full queue fails.
+  pub fn send(&mut self, bytes: &[u8], fds: &[BorrowedFd<'_>]) -> Result<(), WireError> {
+    let window = self.tx.reserve(self.io, bytes.len(), fds.len())?;
+    window.copy_from_slice(bytes);
+    self.tx.commit(bytes.len(), fds)
+  }
+
+  /// Build a message of at most `size` bytes.
+  ///
+  /// Leave `fds` empty if your message doesn't need to send one. You may close your fds after
+  /// sending them since this function copies them.
+  ///
+  /// `build` gets a slice of exactly `size` bytes and returns how many of them it wrote. Anything
+  /// it leaves unwritten before that is not sent. If it returns an error nothing is queued. `fds`
+  /// works like in [`send`](Self::send).
+  ///
+  /// The intended use of this method is for sending hand-written messages. See [`wire::Writer`] for
+  /// constructing a [`Message`].
+  ///
+  /// The slice holds whatever the buffer had before, so `build` must write every byte it counts,
+  /// padding included.
+  ///
+  /// # Errors
+  ///
+  /// Returns an error if the message is larger than the send buffer, if there are more than 28
+  /// fds, if flushing a full queue fails, or if `build` fails.
+  pub fn send_with<F>(
+    &mut self,
+    size: usize,
+    fds: &[BorrowedFd<'_>],
+    build: F,
+  ) -> Result<(), WireError>
+  where
+    F: FnOnce(&mut [u8]) -> Result<usize, MessageError>,
+  {
+    let window = self.tx.reserve(self.io, size, fds.len())?;
+    let len = build(window)?;
+    if len > size {
+      return Err(WireError::MessageTooLarge);
+    }
+    self.tx.commit(len, fds)
+  }
+
+  /// Send everything queued so far.
+  ///
+  /// [`Connection::fill`] does this on its own. You only need it when you wait for the socket
+  /// yourself, or before you exit.
+  ///
+  /// # Errors
+  ///
+  /// Returns an error if the socket write fails.
+  pub fn flush(&mut self) -> Result<(), WireError> {
+    self.tx.flush(self.io)
   }
 
   /// Allocate a new ID.
@@ -441,20 +606,25 @@ impl Ctx<'_> {
 
 /// A Wayland connection.
 ///
-/// Incoming messages are buffered in a static `[u8; N]` which is 4096 bytes by default. Specify `N`
-/// to pick a different size. A message that does not fit returns a [`WireError::MessageTooLarge`].
+/// It has two buffers. `T` queues requests until they're sent, and `R` holds incoming data until it
+/// makes a whole message. Both are a `[u8; 4096]` by default, and `R` is the same as `T` unless you
+/// say otherwise. [`StaticConnection`] is a shorthand for picking other sizes.
 ///
-/// With the `alloc` feature, `R` can be a `Vec<u8>` instead. It starts small and grows as messages
-/// need it, until `N` bytes or [`u16::MAX`] (Wayland message cap). A message over that also returns
-/// [`WireError::MessageTooLarge`]. `HeapConnection` does the same with `N` set to the max.
-pub struct Connection<const N: usize = DEFAULT_RX_CAP, R = [u8; N]> {
+/// Requests are written to the socket on [`flush`](Self::flush), or by [`fill`](Self::fill) just
+/// before it waits for the compositor. A message that doesn't fit its buffer is a
+/// [`WireError::MessageTooLarge`].
+///
+/// With the `alloc` feature, both buffers can be `Vec<u8>`s instead. They grow as needed, up to
+/// [`u16::MAX`] bytes (the Wayland message cap). See `HeapConnection`.
+pub struct Connection<T = [u8; DEFAULT_MSG_CAP], R = T> {
   io: Io,
   ids: IdAlloc,
   fds: FdQueue<MAX_FDS>,
+  tx: Tx<T>,
   rx: Rx<R>,
 }
 
-impl<const N: usize, R: Buffer> Connection<N, R> {
+impl<T: Buffer, R: Buffer> Connection<T, R> {
   /// Connect to the Wayland server using the given `io`.
   ///
   /// To actually connect, you first need to intialize an [`Io`] struct with the path to the socket
@@ -468,6 +638,7 @@ impl<const N: usize, R: Buffer> Connection<N, R> {
       ids: IdAlloc::new(),
       fds: FdQueue::new(),
       rx: Rx::new(),
+      tx: Tx::new(),
     }
   }
 
@@ -486,17 +657,43 @@ impl<const N: usize, R: Buffer> Connection<N, R> {
     self.ids.alloc()
   }
 
-  /// Send a message to the Wayland server.
-  ///
-  /// Leave `fds` empty if your message need not send one.
-  ///
-  /// See [`wire::Writer`] for constructing a [`Message`] and getting its bytes.
+  /// Queue a finished message for the Wayland server. See [`Ctx::send`].
   ///
   /// # Errors
   ///
-  /// Returns an error if sending a message fails, or if the Fd queue is full.
-  pub fn send(&self, bytes: &[u8], fds: &[BorrowedFd<'_>]) -> Result<(), WireError> {
-    self.io.send(bytes, fds)
+  /// Returns an error if the message is larger than the send buffer, if there are more than 28
+  /// fds, or if flushing a full queue fails.
+  pub fn send(&mut self, bytes: &[u8], fds: &[BorrowedFd<'_>]) -> Result<(), WireError> {
+    self.split().1.send(bytes, fds)
+  }
+
+  /// Build a message in the send buffer. See [`Ctx::send_with`].
+  ///
+  /// # Errors
+  ///
+  /// Returns an error if the message is larger than the send buffer, if there are more than 28
+  /// fds, if flushing a full queue fails, or if `build` fails.
+  pub fn send_with<F>(
+    &mut self,
+    size: usize,
+    fds: &[BorrowedFd<'_>],
+    build: F,
+  ) -> Result<(), WireError>
+  where
+    F: FnOnce(&mut [u8]) -> Result<usize, MessageError>,
+  {
+    self.split().1.send_with(size, fds, build)
+  }
+
+  /// Send everything queued so far.
+  ///
+  /// [`fill`](Self::fill) does this on its own. Use this if you wait for the socket yourself or before you exit.
+  ///
+  /// # Errors
+  ///
+  /// Returns an error if the socket write fails.
+  pub fn flush(&mut self) -> Result<(), WireError> {
+    self.tx.flush(&self.io)
   }
 
   /// Get the size of the buffered message.
@@ -505,24 +702,26 @@ impl<const N: usize, R: Buffer> Connection<N, R> {
     self.rx.buffered()
   }
 
-  /// Receive messages from the Wayland server.
+  /// Receive messages from the Wayland server. Queued data is flushed first.
   ///
   /// # Errors
   ///
-  /// Returns an error if receiving data fails, if the data received is too large or if the Fd queue
-  /// is full.
+  /// Returns an error if flushing or receiving data fails, if the data received is too large or if
+  /// the Fd queue is full.
   pub fn fill(&mut self) -> Result<(), WireError> {
-    self.rx.fill(&self.io, &mut self.fds, N)
+    self.tx.flush(&self.io)?;
+    self.rx.fill(&self.io, &mut self.fds)
   }
 
   /// Split the connection into the receiving buffer [`Rx`] and the borrowed connection [`Ctx`].
-  pub fn split(&mut self) -> (&mut Rx<R>, Ctx<'_>) {
+  pub fn split(&mut self) -> (&mut Rx<R>, Ctx<'_, T>) {
     (
       &mut self.rx,
       Ctx {
         io: &self.io,
         ids: &mut self.ids,
         fds: &mut self.fds,
+        tx: &mut self.tx,
       },
     )
   }
@@ -534,13 +733,16 @@ impl<const N: usize, R: Buffer> Connection<N, R> {
   }
 }
 
-impl<const N: usize, R: Buffer> AsFd for Connection<N, R> {
+impl<T: Buffer, R: Buffer> AsFd for Connection<T, R> {
   fn as_fd(&self) -> BorrowedFd<'_> {
     self.io.as_fd()
   }
 }
 
+/// A [`Connection`] with fixed size buffers: `N` bytes to send with and `M` to receive into.
+pub type StaticConnection<const N: usize, const M: usize> = Connection<[u8; N], [u8; M]>;
+
 #[cfg(feature = "alloc")]
-/// A [`Connection`] with a dynamically sized receive buffer. By default, it grows to [`u16::MAX`]
-/// bytes (Wayland message cap). To cap it lower, use `Connection<N, Vec<u8>>`.
-pub type HeapConnection = Connection<{ u16::MAX as usize }, alloc::vec::Vec<u8>>;
+/// A [`Connection`] whose send and receive buffers are `Vec<u8>`s that grow as needed, up to
+/// [`u16::MAX`] bytes.
+pub type HeapConnection = Connection<alloc::vec::Vec<u8>, alloc::vec::Vec<u8>>;
