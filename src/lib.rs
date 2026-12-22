@@ -43,8 +43,8 @@
 //!
 //! # Other features
 //!
-//! - `alloc` adds `transport::HeapConnection`, a connection whose buffers grow as needed instead
-//!   of being fixed arrays. It needs a global allocator in your binary.
+//! - `alloc` adds `transport::HeapConnection`, a connection whose buffers grow as needed instead of
+//!   being fixed arrays. It needs a global allocator in your binary.
 //! - `fmt` implements [`Display`](core::fmt::Display) and [`Error`](core::error::Error) for the
 //!   error types, so they work with `write!` and `?` in your own error handling.
 //!

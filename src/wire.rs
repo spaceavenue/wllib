@@ -13,8 +13,8 @@
 //!
 //! A [`Writer`] fills a slice you hand it, normally the window that
 //! [`Ctx::send_with`](crate::transport::Ctx::send_with) gives you in the send buffer. That is how
-//! the generated bindings build their requests, and you can do the same to handwrite one. The window
-//! may hold bytes from earlier messages, so the writer writes every byte it counts, padding
+//! the generated bindings build their requests, and you can do the same to handwrite one. The
+//! window may hold bytes from earlier messages, so the writer writes every byte it counts, padding
 //! included.
 //!
 //! Some requirements as defined by Wayland:

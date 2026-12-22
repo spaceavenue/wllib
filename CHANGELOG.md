@@ -1,4 +1,9 @@
-[0.3.0] - Unreleased
+[0.4.0] - 2026-12-22
+**BREAKING**
+- `Ctx<'a, B>` is now back to being `Ctx<'a>`. Everything changed with it in the previous release
+  is now back to how it was pre-0.3.0
+
+[0.3.0] - 2026-12-21
 - Requests are queued in a send buffer and written together, on `flush` or when `fill` (and
   therefore,`dispatch_once` and `roundtrip`) is about to wait for the compositor. Added
   `Connection::flush` and `Ctx::flush`.
@@ -39,5 +44,6 @@
 [0.1.0]
 - No releases made but the version is tagged regardless
 
+[0.4.0]: https://github.com/spaceavenue/wllib/compare/v0.3.0..v0.4.0
 [0.3.0]: https://github.com/spaceavenue/wllib/compare/v0.2.0..v0.3.0
 [0.2.0]: https://github.com/spaceavenue/wllib/compare/v0.1.0..v0.2.0

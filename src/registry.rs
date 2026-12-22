@@ -30,9 +30,9 @@ pub trait GlobalHandler {
   /// Example implementation: match on `interface` and call [`bind_typed`] to claim the ones you
   /// want.
   #[allow(clippy::missing_errors_doc)]
-  fn on_global<T: Buffer>(
+  fn on_global(
     &mut self,
-    cx: &mut Ctx<'_, T>,
+    cx: &mut Ctx<'_>,
     name: u32,
     interface: &str,
     version: u32,
@@ -47,8 +47,8 @@ pub trait GlobalHandler {
 /// # Errors
 ///
 /// Returns an error if allocating an Id or the `wl_registry::bind` request fails.
-pub fn bind_typed<I: Interface, T: Buffer>(
-  cx: &mut Ctx<'_, T>,
+pub fn bind_typed<I: Interface>(
+  cx: &mut Ctx<'_>,
   registry: Id<WlRegistry>,
   name: u32,
   advertised: u32,
@@ -68,8 +68,8 @@ pub fn bind_typed<I: Interface, T: Buffer>(
 /// # Errors
 ///
 /// This function can error if the `wl_registry::bind` request fails.
-pub fn bind<T: Buffer>(
-  cx: &mut Ctx<'_, T>,
+pub fn bind(
+  cx: &mut Ctx<'_>,
   registry: Id<WlRegistry>,
   name: u32,
   interface: &str,
@@ -98,9 +98,9 @@ struct CrawlAdapter<'a, T> {
 }
 
 impl<H: GlobalHandler + EventHandler> EventHandler for CrawlAdapter<'_, H> {
-  fn handle_event<T: Buffer>(
+  fn handle_event(
     &mut self,
-    cx: &mut Ctx<'_, T>,
+    cx: &mut Ctx<'_>,
     msg: crate::wire::Message<'_>,
   ) -> Result<(), WireError> {
     if msg.header.object_id == self.registry.raw()

@@ -78,7 +78,10 @@ pub fn interface(iface: &Interface) -> TokenStream {
 
       impl #event_enum_lifetime Event #event_enum_lifetime {
         #parse_fn_docs
-        pub fn parse<T: ::wllib::transport::Buffer>(msg: &::wllib::wire::Message #event_msg_lifetime, #ctx_used: &mut Ctx<'_, T>) -> Result<Option<#ret>, WireError> {
+        pub fn parse(
+          msg: &::wllib::wire::Message #event_msg_lifetime,
+          #ctx_used: &mut Ctx<'_>
+        ) -> Result<Option<#ret>, WireError> {
           let mut r = msg.args();
           match msg.header.opcode {
             #(#event_implementation),*
@@ -257,7 +260,7 @@ fn request(req: &Message) -> Option<(TokenStream, TokenStream)> {
   };
 
   let signature = quote! {
-    fn #name<T: ::wllib::transport::Buffer>(self, cx: &mut Ctx<'_, T> #(, #params)*) -> Result<#ret, WireError>
+    fn #name(self, cx: &mut Ctx<'_> #(, #params)*) -> Result<#ret, WireError>
   };
 
   let declaration = quote! { #request_doc #signature; };

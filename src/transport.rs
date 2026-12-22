@@ -358,6 +358,15 @@ impl<B: Buffer> Rx<B> {
   }
 }
 
+trait TxQueue {
+  /// Make room for `size` bytes and `nfds` fds. If the queue is too full, it will be flushed first.
+  fn reserve(&mut self, io: &Io, size: usize, nfds: usize) -> Result<&mut [u8], WireError>;
+  /// Queue the first `len` bytes of the message window along with a copy of all `fds`.
+  fn commit(&mut self, len: usize, fds: &[BorrowedFd<'_>]) -> Result<(), WireError>;
+  /// Send all queued messages and fds.
+  fn flush(&mut self, io: &Io) -> Result<(), WireError>;
+}
+
 /// The sending end of [`Connection`]. It buffers outgoing messages and fds.
 struct Tx<B> {
   buf: B,
@@ -381,7 +390,9 @@ impl<B: Buffer> Tx<B> {
     }
     Ok(())
   }
+}
 
+impl<B: Buffer> TxQueue for Tx<B> {
   /// Make room for `size` bytes and `nfds` fds. If the queue is too full, it will be flushed first.
   fn reserve(&mut self, io: &Io, size: usize, nfds: usize) -> Result<&mut [u8], WireError> {
     if size > self.buf.max_len().min(MAX_MESSAGE) {
@@ -500,14 +511,14 @@ impl Default for IdAlloc {
 }
 
 /// A borrowed version of [`Connection`].
-pub struct Ctx<'a, B> {
+pub struct Ctx<'a> {
   io: &'a Io,
   ids: &'a mut IdAlloc,
   fds: &'a mut FdQueue<MAX_FDS>,
-  tx: &'a mut Tx<B>,
+  tx: &'a mut dyn TxQueue,
 }
 
-impl<B: Buffer> Ctx<'_, B> {
+impl Ctx<'_> {
   /// Queue a finished message for the Wayland server.
   ///
   /// Leave `fds` empty if your message doesn't need to send one. You may close your fds after
@@ -714,7 +725,7 @@ impl<T: Buffer, R: Buffer> Connection<T, R> {
   }
 
   /// Split the connection into the receiving buffer [`Rx`] and the borrowed connection [`Ctx`].
-  pub fn split(&mut self) -> (&mut Rx<R>, Ctx<'_, T>) {
+  pub fn split(&mut self) -> (&mut Rx<R>, Ctx<'_>) {
     (
       &mut self.rx,
       Ctx {

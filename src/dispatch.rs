@@ -27,18 +27,11 @@ pub trait EventHandler {
   ///
   /// `cx` allows sending requests, allocating ids and taking received FDs while `msg` is borrowed.
   #[allow(clippy::missing_errors_doc)]
-  fn handle_event<T: Buffer>(
-    &mut self,
-    cx: &mut Ctx<'_, T>,
-    msg: Message<'_>,
-  ) -> Result<(), WireError>;
+  fn handle_event(&mut self, cx: &mut Ctx<'_>, msg: Message<'_>) -> Result<(), WireError>;
 }
 
 /// Handle events addressed to `wl_display` itself.
-pub(crate) fn handle_display_event<T: Buffer>(
-  cx: &mut Ctx<'_, T>,
-  msg: &Message<'_>,
-) -> Result<bool, WireError> {
+pub(crate) fn handle_display_event(cx: &mut Ctx<'_>, msg: &Message<'_>) -> Result<bool, WireError> {
   if msg.header.object_id != DISPLAY_ID.raw() {
     return Ok(false);
   }

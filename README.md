@@ -52,7 +52,7 @@ use wllib::protocols::wl_compositor::WlCompositor;
 use wllib::protocols::wl_display::Requests as _;
 use wllib::protocols::wl_registry::WlRegistry;
 use wllib::registry::{GlobalHandler, bind_typed, crawl};
-use wllib::transport::{Buffer, Connection, Ctx, Io};
+use wllib::transport::{Connection, Ctx, Io};
 use wllib::wire::Message;
 
 #[derive(Default)]
@@ -62,9 +62,9 @@ struct State {
 }
 
 impl GlobalHandler for State {
-  fn on_global<T: Buffer>(
+  fn on_global(
     &mut self,
-    cx: &mut Ctx<'_, T>,
+    cx: &mut Ctx<'_>,
     name: u32,
     interface: &str,
     version: u32,
@@ -79,11 +79,7 @@ impl GlobalHandler for State {
 }
 
 impl EventHandler for State {
-  fn handle_event<T: Buffer>(
-    &mut self,
-    _cx: &mut Ctx<'_, T>,
-    _msg: Message<'_>,
-  ) -> Result<(), WireError> {
+  fn handle_event(&mut self, _cx: &mut Ctx<'_>, _msg: Message<'_>) -> Result<(), WireError> {
     // match on `msg.header.object_id`, then parse with that interface's `Event::parse`.
     Ok(())
   }
